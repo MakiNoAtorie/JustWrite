@@ -12,8 +12,14 @@ fn err(e: io::Error) -> String {
     e.to_string()
 }
 
-/// Makes the working copy match `state` (tree, text and comments).
+/// Makes the working copy match `state` (tree and text).
 pub(super) fn apply_state(project: &mut Project, state: &State) -> Result<(), String> {
+    // Every old text is read before anything is removed, so a missing blob changes nothing.
+    let mut texts = Vec::new();
+    for (id, entry) in &state.items {
+        let Some(file) = state.tree.find(id).and_then(Node::file) else { continue };
+        texts.push((file, project.work.read(&format!("history/blobs/{}", entry.blob)).map_err(err)?));
+    }
     // Files of chapters that are not part of that state go; the history still has their text.
     let current: Vec<String> = [Section::Manuscript, Section::Notes]
         .iter()
@@ -24,9 +30,7 @@ pub(super) fn apply_state(project: &mut Project, state: &State) -> Result<(), St
     }
     project.manifest.tree = state.tree.clone();
     project.manifest.title = state.title.clone();
-    for (id, entry) in &state.items {
-        let Some(file) = project.manifest.tree.find(id).and_then(Node::file) else { continue };
-        let bytes = project.work.read(&format!("history/blobs/{}", entry.blob)).map_err(err)?;
+    for (file, bytes) in texts {
         project.work.write(&file, &bytes).map_err(err)?;
     }
     project.save_manifest().map_err(err)
@@ -35,7 +39,7 @@ pub(super) fn apply_state(project: &mut Project, state: &State) -> Result<(), St
 /// Re-anchors the comments after text changed under them. Comments are never dropped.
 pub(super) fn reanchor_comments(project: &Project, items: &[String]) -> Result<(), String> {
     use crate::core::comments::CommentSet;
-    let mut set = project.work.read(COMMENTS).map(|b| CommentSet::parse(&b)).unwrap_or_default();
+    let mut set = CommentSet::load(&project.work);
     if set.comments.is_empty() {
         return Ok(());
     }

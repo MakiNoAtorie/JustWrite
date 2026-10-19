@@ -118,7 +118,15 @@ impl Storage for LocalStorage {
         // A short-lived reader or antivirus handle can delay replacement on Windows.
         for attempt in 0..5 {
             match temporary.persist(&target) {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    // The rename is on disk only once the folder is; best effort, as some file
+                    // systems refuse to sync a folder.
+                    #[cfg(unix)]
+                    if let Some(parent) = target.parent() {
+                        let _ = File::open(parent).and_then(|folder| folder.sync_all());
+                    }
+                    return Ok(());
+                }
                 Err(error)
                     if attempt < 4 && error.error.kind() == io::ErrorKind::PermissionDenied =>
                 {

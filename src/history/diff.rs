@@ -129,11 +129,13 @@ pub struct Options<'a> {
 }
 
 fn prepare(text: &str, options: &Options) -> String {
-    if options.hide_notes {
-        notes::strip(text)
-    } else {
-        notes::to_display(text, options.marker).0
+    let mut text = if options.hide_notes { notes::strip(text) } else { notes::to_display(text, options.marker).0 };
+    // Line endings are not changes to the text: CRLF reads as LF and the last line always ends.
+    text = text.replace("\r\n", "\n");
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
     }
+    text
 }
 
 /// Line-by-line differences for one chapter, with changed words marked inside changed lines.
@@ -253,6 +255,8 @@ mod tests {
         assert!(r.iter().any(|r| matches!(r.kind, RowKind::Skip(n) if n > 10)));
         assert!(r.len() < 12);
         assert!(rows("same\n", "same\n", &options(&marker)).iter().all(|r| r.kind == RowKind::Equal || matches!(r.kind, RowKind::Skip(_))));
+        // Line endings alone are no change.
+        assert!(rows("a\r\nb", "a\nb\n", &options(&marker)).iter().all(|r| !matches!(r.kind, RowKind::Delete | RowKind::Insert)));
     }
 
     #[test]

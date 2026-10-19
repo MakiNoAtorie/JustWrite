@@ -58,6 +58,9 @@ pub struct Comment {
     /// The commented text no longer exists.
     #[serde(default)]
     pub orphaned: bool,
+    /// Fields from a newer version, kept as they are.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// One change to a text: `removed` characters at `start` were replaced by `inserted` characters.
@@ -180,8 +183,23 @@ pub struct Filter {
 }
 
 impl CommentSet {
+    /// Lenient: damaged bytes give an empty set. Only for copies nothing writes back (snapshots);
+    /// the live file goes through [`CommentSet::load`].
     pub fn parse(bytes: &[u8]) -> Self {
         serde_json::from_slice(bytes).unwrap_or_default()
+    }
+    /// Reads the project's `comments.json`. A file that does not parse is first copied to
+    /// `comments-damaged-<time>.json`, so the next write of the empty set cannot erase it.
+    pub fn load(work: &crate::jw::workdir::WorkDir) -> Self {
+        use crate::jw::manifest::COMMENTS;
+        let Ok(bytes) = work.read(COMMENTS) else { return Self::default() };
+        match serde_json::from_slice(&bytes) {
+            Ok(set) => set,
+            Err(_) => {
+                let _ = work.write_once(&format!("comments-damaged-{}.json", crate::jw::time::now()), &bytes);
+                Self::default()
+            }
+        }
     }
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("serialize comments")
@@ -232,6 +250,7 @@ impl CommentSet {
             tag: tag.trim().to_lowercase(),
             replies: Vec::new(),
             orphaned: false,
+            extra: Default::default(),
         });
         Ok(id)
     }

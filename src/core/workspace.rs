@@ -58,13 +58,22 @@ pub struct Match {
     pub line: usize,
     pub preview: String,
 }
-/// ASCII lowercasing keeps byte offsets identical, so match positions stay valid in the original text.
-fn fold(text: &str, case: bool) -> std::borrow::Cow<'_, str> {
+/// Lowercases each character whose lowercase is one character of the same UTF-8 length (`Á`, `Ñ`
+/// and the rest), so byte and character offsets stay valid in the original text.
+pub fn fold(text: &str, case: bool) -> std::borrow::Cow<'_, str> {
     if case {
-        text.into()
-    } else {
-        text.to_ascii_lowercase().into()
+        return text.into();
     }
+    text.chars()
+        .map(|c| {
+            let mut lower = c.to_lowercase();
+            match (lower.next(), lower.next()) {
+                (Some(l), None) if l.len_utf8() == c.len_utf8() => l,
+                _ => c,
+            }
+        })
+        .collect::<String>()
+        .into()
 }
 pub fn replace_all(text: &str, query: &str, with: &str, case: bool) -> String {
     if query.is_empty() {
@@ -182,5 +191,9 @@ mod tests {
         assert_eq!(find(&text, "hello", true, 10).len(), 1);
         assert_eq!(replace_all("Hello é hello", "hello", "x", false), "x é x");
         assert_eq!(replace_all("Hello é hello", "hello", "x", true), "Hello é x");
+        let spanish = ropey::Rope::from_str("Ángel y ÑANDÚ, ángel");
+        assert_eq!(find(&spanish, "ángel", false, 10).iter().map(|m| m.0).collect::<Vec<_>>(), [0, 15]);
+        assert_eq!(find(&spanish, "ñandú", false, 10)[0].0, 8);
+        assert_eq!(replace_all("Ángel, ángel", "ÁNGEL", "x", false), "x, x");
     }
 }

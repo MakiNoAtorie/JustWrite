@@ -157,7 +157,7 @@ fn import_line(history: &mut History, work: &WorkDir, their_history: &History, t
     // The index stays oldest first.
     history.snapshots.sort_by_key(|s| s.time);
     history.rewrite_index(work).map_err(err)?;
-    history.lines.lines.push(Line { name: line.clone(), created: now });
+    history.lines.lines.push(Line { name: line.clone(), created: now, extra: Default::default() });
     history.save_lines(work).map_err(err)?;
     let head = history.record(work, theirs, Kind::Manual, "The version from the other computer", &line, now, None).map_err(err)?;
     Ok((line, head))
@@ -175,9 +175,15 @@ pub fn merge_file(history: &mut History, project: &mut Project, jw: &Path, now: 
     let their_history = History::load(&their_work);
     // The newest snapshot both computers have: where the two versions parted, or earlier.
     // When the other computer works on another line, its text is not a later form of the text
-    // here: nothing is compared, so every chapter that differs stays as it is here.
+    // here: nothing is compared, so every chapter that differs stays as it is here. A shared
+    // snapshot that is on another line there (an old "Alt" head) is not where the two parted.
     let same_line = their_history.current_line() == history.current_line();
-    let common = history.snapshots.iter().rev().find(|s| same_line && their_history.get(&s.id).is_some()).map(|s| s.id.clone());
+    let common = history
+        .snapshots
+        .iter()
+        .rev()
+        .find(|s| same_line && their_history.get(&s.id).is_some_and(|t| t.line == their_history.current_line()))
+        .map(|s| s.id.clone());
     let base = match common {
         Some(id) => Some(history.state(&project.work, &id).map_err(err)?),
         None => None,
@@ -214,8 +220,9 @@ pub fn merge_file(history: &mut History, project: &mut Project, jw: &Path, now: 
         }
     } else if here != there {
         report.lists_differ = before.as_ref() != Some(&there);
-        for id in theirs.items.keys() {
-            if merged.tree.find(id).is_none() && in_base(id).is_none() {
+        // Chapters added there, and chapters removed here but changed there, go to the end.
+        for (id, entry) in &theirs.items {
+            if merged.tree.find(id).is_none() && in_base(id).is_none_or(|b| b.blob != entry.blob) {
                 add_node(&mut merged.tree, &theirs.tree, id);
             }
         }
@@ -370,6 +377,14 @@ mod tests {
         let order: Vec<&str> = f.project.manifest.tree.manuscript.iter().map(Node::id).collect();
         assert_eq!(order, [our_new.as_str(), f.ids[0].as_str(), f.ids[1].as_str(), their_new.as_str()]);
         assert_eq!(f.project.read_text(&their_new).unwrap(), "From there.\n");
+
+        // Deleted here but changed there: their edits come back at the end.
+        let (mut f, mut history, mut theirs, _, _there) = two_computers();
+        theirs.write_text(&f.ids[1].clone(), "Changed there.\n").unwrap();
+        theirs.pack(true).unwrap();
+        f.project.delete(&f.ids[1].clone()).unwrap();
+        merge_file(&mut history, &mut f.project, &theirs.path, 300).unwrap();
+        assert_eq!(f.project.read_text(&f.ids[1]).unwrap(), "Changed there.\n");
 
         // Another project is refused.
         let other = fixture();

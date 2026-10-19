@@ -96,12 +96,21 @@ impl Builder {
     }
 }
 
+/// Longest chapter title kept.
+const TITLE_LENGTH: usize = 120;
+
+fn is_title(pattern: &regex_lite::Regex, text: &str) -> bool {
+    text.chars().count() <= TITLE_LENGTH && pattern.find(text).is_some_and(|m| m.start() == 0)
+}
+
 fn is_placeholder(c: char) -> bool {
     (c as u32) >= 0x100000
 }
 
 pub fn split(raw: &Raw, options: &Options) -> Result<Imported, String> {
     let pattern = match &options.by {
+        // An empty pattern would match every paragraph and make each a chapter title.
+        By::Pattern(p) if p.trim().is_empty() => return Err("Type a pattern for the chapter titles".into()),
         By::Pattern(p) => Some(regex_lite::Regex::new(p).map_err(|e| format!("That pattern is not valid: {e}"))?),
         _ => None,
     };
@@ -128,7 +137,9 @@ pub fn split(raw: &Raw, options: &Options) -> Result<Imported, String> {
         let boundary: Option<(bool, String)> = match (&options.by, &para.kind) {
             (By::Headings(level), Kind::Heading(n)) if n < level && options.parts => Some((true, plain(&para.text))),
             (By::Headings(level), Kind::Heading(n)) if n <= level => Some((false, plain(&para.text))),
-            (By::Pattern(_), Kind::Body) if pattern.as_ref().is_some_and(|re| re.is_match(&plain(&para.text))) => Some((false, plain(&para.text))),
+            // A title is matched from the start of a short paragraph: a match inside prose, or a
+            // paragraph too long for a title, stays text.
+            (By::Pattern(_), Kind::Body) if pattern.as_ref().is_some_and(|re| is_title(re, &plain(&para.text))) => Some((false, plain(&para.text))),
             (By::PageBreaks, _) if para.page_break_before && current.as_ref().is_some_and(|c| !c.lines.is_empty()) => Some((false, String::new())),
             _ => None,
         };
@@ -236,9 +247,13 @@ pub fn split(raw: &Raw, options: &Options) -> Result<Imported, String> {
                     .filter(|(_, r)| r.start < r.end)
                     .filter_map(|(id, range)| comments.get(&id).map(|c| ChapterComment { range, body: c.body.clone(), created: c.created }))
                     .collect();
-                out.push(Item::Chapter(Chapter { title: title.chars().take(120).collect(), text: clean, comments }));
+                out.push(Item::Chapter(Chapter { title: title.chars().take(TITLE_LENGTH).collect(), text: clean, comments }));
             }
         }
+    }
+    // A project needs a chapter: an empty file is not imported as a project with none.
+    if !out.iter().any(|i| matches!(i, Item::Chapter(_))) {
+        return Err("The file has no text to import".into());
     }
     let title = raw.title.clone().or(document_title).unwrap_or_else(|| "Imported manuscript".into());
     Ok(Imported { title, items: out })
@@ -297,6 +312,11 @@ mod tests {
         assert_eq!(one.text, format!("It began.\n{} remember the storm\nThen it rained.\n###newscene###\nLater.\n", notes::LINE));
         assert_eq!(notes::word_count(&one.text), 6);
         assert!(split(&raw, &Options { by: By::Pattern("(".into()), ..Options::default() }).is_err());
+        // A blank pattern is refused; a pattern finds titles only at the start of a short paragraph.
+        assert!(split(&raw, &Options { by: By::Pattern(" ".into()), ..Options::default() }).is_err());
+        let raw = read_plain(&format!("CHAPTER ONE\nShe read CHAPTER TWO aloud.\nCHAPTER {}\n", "word ".repeat(40)), Paragraphs::Lines);
+        let imported = split(&raw, &Options { by: By::Pattern("CHAPTER".into()), ..Options::default() }).unwrap();
+        assert_eq!(titles(&imported), ["CHAPTER ONE"]);
         // Other markers work the same way.
         let raw = read_plain("Text\n// aside\nMore\n", Paragraphs::Lines);
         let imported = split(&raw, &Options { comment_prefix: "//".into(), ..Options::default() }).unwrap();
@@ -314,7 +334,7 @@ mod tests {
         let whole = split(&raw, &Options::default()).unwrap();
         assert_eq!(titles(&whole), ["My Story"]);
         assert_eq!(whole.chapters().next().unwrap().text, "A\nB\nC\nD\n");
-        assert!(split(&Raw::default(), &Options::default()).unwrap().items.is_empty());
+        assert!(split(&Raw::default(), &Options::default()).is_err(), "nothing to import is an error, not a project without chapters");
     }
 
     #[test]

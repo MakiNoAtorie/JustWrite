@@ -20,7 +20,7 @@ pub fn doomed(history: &History, policy: &SnapshotPolicy, now: i64) -> Vec<Strin
         .collect();
     let mut keep: HashSet<&str> = HashSet::new();
     // Within a bucket of time on one line, the newest automatic snapshot survives.
-    let mut newest: std::collections::HashMap<(String, i64, bool), &str> = std::collections::HashMap::new();
+    let mut newest: std::collections::HashMap<(String, i64, bool), (i64, &str)> = std::collections::HashMap::new();
     for s in history.snapshots.iter().filter(|s| s.kind == Kind::Auto) {
         let age_days = (now - s.time) / DAY;
         if age_days < policy.keep_all_days as i64 {
@@ -32,10 +32,13 @@ pub fn doomed(history: &History, policy: &SnapshotPolicy, now: i64) -> Vec<Strin
         } else {
             (time::day(s.time).div_euclid(7), true)
         };
-        // Snapshots are oldest first, so a later one replaces an earlier one in its bucket.
-        newest.insert((s.line.clone(), bucket, weekly), &s.id);
+        // The latest in time wins, even when a clock change put it earlier in the list.
+        let slot = newest.entry((s.line.clone(), bucket, weekly)).or_insert((s.time, &s.id));
+        if s.time >= slot.0 {
+            *slot = (s.time, &s.id);
+        }
     }
-    keep.extend(newest.values().copied());
+    keep.extend(newest.values().map(|&(_, id)| id));
     history
         .snapshots
         .iter()
@@ -86,7 +89,9 @@ pub fn trimmed(history: &History, trim: &Trim, now: i64) -> Vec<String> {
     let mut gone = Vec::new();
     // Newest first, so the first snapshot met in a span of time is the one that stays. A snapshot
     // that is not up for removal counts too: it is the one kept for its span.
-    for s in history.snapshots.iter().rev() {
+    let mut order: Vec<_> = history.snapshots.iter().collect();
+    order.sort_by_key(|s| s.time);
+    for s in order.into_iter().rev() {
         let span = match trim.keep {
             Keep::Hourly => Some(s.time.div_euclid(3600)),
             Keep::Daily => Some(time::day(s.time)),
@@ -122,6 +127,7 @@ mod tests {
             items: 0,
             signature: id.into(),
             restored_from: None,
+            extra: Default::default(),
         }
     }
     #[test]

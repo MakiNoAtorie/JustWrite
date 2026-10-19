@@ -8,7 +8,7 @@ use crate::{
         self, diff, restore,
         store::{Kind as SnapshotKind, SnapshotMeta, State},
     },
-    jw::{self, manifest::COMMENTS},
+    jw,
 };
 use forms::ExportRequest;
 use std::collections::{HashMap, HashSet};
@@ -90,6 +90,37 @@ pub struct PreviewView {
     pub total: f32,
     pub first_visible: usize,
     pub warnings: Vec<String>,
+    /// Beside the text: how far through the chapter the caret is, for the pages to go there.
+    pub follow: Option<f32>,
+}
+impl PreviewView {
+    fn new(request: ExportRequest, version: u64, spreads: bool) -> Self {
+        Self {
+            request,
+            typeset: None,
+            error: None,
+            version,
+            zoom: 1.,
+            scroll: 0.,
+            spreads,
+            cache: HashMap::new(),
+            requested: HashSet::new(),
+            worker: None,
+            viewport: 800.,
+            total: 0.,
+            first_visible: 0,
+            warnings: Vec::new(),
+            follow: None,
+        }
+    }
+    /// The wheel moves through the pages, or changes the zoom with Ctrl or Cmd held.
+    pub fn wheel(&mut self, rows: i32, zoom: bool) {
+        if zoom {
+            self.zoom = if rows < 0 { (self.zoom * 1.1).min(4.) } else { (self.zoom / 1.1).max(0.3) };
+        } else {
+            self.scroll = (self.scroll + rows as f32 * 40.).clamp(0., (self.total - self.viewport).max(0.));
+        }
+    }
 }
 
 pub(super) fn kind_name(kind: SnapshotKind) -> &'static str {
@@ -167,7 +198,7 @@ impl App {
     /// Everything open is stale after a restore: tree, titles, text and comments.
     pub(super) fn after_restore(&mut self) {
         let Some(state) = &mut self.project else { return };
-        state.comments = state.core.work.read(COMMENTS).map(|b| CommentSet::parse(&b)).unwrap_or_default();
+        state.comments = CommentSet::load(&state.core.work);
         state.touch();
         let gone: Vec<u64> = self
             .tabs
@@ -214,10 +245,15 @@ impl App {
             }
             ScreenAct::RestoreProject(i) => {
                 let Some(id) = self.snapshot_id(i) else { return };
-                self.restore_snapshot(&id);
+                if self.confirm_restore(format!("project {id}"), "the whole project") {
+                    self.restore_snapshot(&id);
+                }
             }
             ScreenAct::RestoreItem(i, item) => {
                 let Some(id) = self.snapshot_id(i) else { return };
+                if !self.confirm_restore(format!("item {id} {item}"), "this chapter") || self.still_saving() {
+                    return;
+                }
                 self.flush_tabs();
                 let result = self.project.as_mut().map_or(Err("No project".into()), |s| restore::restore_item(&mut s.history, &mut s.core, &id, &item, now));
                 match result {
@@ -239,7 +275,30 @@ impl App {
             _ => {}
         }
     }
+    /// Restore asks first, as Delete does: the first click says what it will do, a second
+    /// click on the same button within five seconds does it.
+    fn confirm_restore(&mut self, key: String, what: &str) -> bool {
+        let now = Instant::now();
+        if self.restore_armed.take().is_some_and(|(armed, at)| armed == key && now.duration_since(at) < Duration::from_secs(5)) {
+            return true;
+        }
+        self.restore_armed = Some((key, now));
+        self.status = format!("Click Restore again to replace {what} with this snapshot.");
+        self.redraw();
+        false
+    }
+    /// A write under way would land after a restore and undo it, so the restore waits.
+    fn still_saving(&mut self) -> bool {
+        let saving = self.tabs.values().any(|t| t.saving);
+        if saving {
+            self.status = "Still saving… try again in a moment.".into();
+        }
+        saving
+    }
     fn restore_snapshot(&mut self, id: &str) {
+        if self.still_saving() {
+            return;
+        }
         self.flush_tabs();
         let now = jw::time::now();
         let result = self.project.as_mut().map_or(Err("No project".into()), |s| restore::restore_project(&mut s.history, &mut s.core, id, now));
@@ -252,6 +311,9 @@ impl App {
         }
     }
     fn switch_line(&mut self, name: &str) {
+        if self.still_saving() {
+            return;
+        }
         self.flush_tabs();
         let now = jw::time::now();
         let result = self.project.as_mut().map_or(Err("No project".into()), |s| restore::switch_line(&mut s.history, &mut s.core, name, now));
@@ -302,7 +364,11 @@ impl App {
             "trim" => self.trim_form(),
             "full" => self.open_history(),
             "line" => self.switch_line(id),
-            "restore" => self.restore_snapshot(id),
+            "restore" => {
+                if self.confirm_restore(format!("project {id}"), "the whole project") {
+                    self.restore_snapshot(id);
+                }
+            }
             "rename" => self.edit_snapshot_form(id),
             "delete" => self.delete_snapshot_form(id),
             "now" => {
@@ -539,18 +605,15 @@ impl App {
             self.form_extra("preview");
         }
     }
-    /// The paged preview of the chapter in the active tab, as a book: the default preset when it
-    /// is a PDF one other than the manuscript, else the print book.
-    pub(super) fn preview_chapter(&mut self) {
-        let Some(item) = self.active_item() else {
-            self.status = "Open a chapter to preview it.".into();
-            return;
-        };
-        self.flush_tabs();
-        let Some(state) = &self.project else { return };
+    /// What a paged preview of the chapter in the active tab needs. It is shown as a book: the
+    /// default preset when it is a PDF one other than the manuscript, else the print book.
+    fn chapter_request(&mut self) -> Result<ExportRequest, String> {
+        let item = self.active_item().ok_or("Open a chapter to preview it.")?;
+        // The text in the tab, not on the disk: the preview must not save, or "Unsaved changes" never shows.
+        let typed = self.active_id().and_then(|id| self.tabs.get(&id)).filter(|t| !t.loading && !t.failed).map(|t| t.document.text.to_string());
+        let state = self.project.as_ref().ok_or("Open a project first.")?;
         if state.core.manifest.tree.locate(&item).is_none_or(|(s, _)| s != crate::jw::manifest::Section::Manuscript) {
-            self.status = "Only manuscript chapters have a paged preview.".into();
-            return;
+            return Err("Only manuscript chapters have a paged preview.".into());
         }
         let manifest_default = &state.core.manifest.settings.default_preset;
         let wanted = if manifest_default.is_empty() { &self.settings.default_preset } else { manifest_default };
@@ -563,82 +626,139 @@ impl App {
         // Only the chapter: no cover, contents page or front and back matter.
         (preset.title_page, preset.toc, preset.copyright_page, preset.dedication) = (false, false, false, false);
         (preset.epigraph, preset.acknowledgments, preset.about_author) = (false, false, false);
-        match crate::export::model::Source::from_project(&state.core, jw::time::now()) {
-            Ok(source) => self.open_preview_for(ExportRequest { source: Arc::new(source), scope: crate::export::model::Scope::Chapters(vec![item]), preset }),
-            Err(error) => self.status = error.to_string(),
+        // ponytail: every chapter is read from the disk for each preview; read only this one if
+        // a long book makes the preview beside the text slow.
+        let mut source = crate::export::model::Source::from_project(&state.core, jw::time::now()).map_err(|e| e.to_string())?;
+        if let Some(typed) = typed {
+            let marker = state.marker.read().map(|m| m.clone()).unwrap_or_default();
+            source.texts.insert(item.clone(), crate::core::notes::to_neutral(&typed, &marker).0);
         }
+        Ok(ExportRequest { source: Arc::new(source), scope: crate::export::model::Scope::Chapters(vec![item]), preset })
     }
-    pub(super) fn open_preview_for(&mut self, request: ExportRequest) {
+    /// Typesets on another thread; the answer comes as a `Preview` event with the version returned.
+    fn typeset_later(&mut self, request: &ExportRequest) -> u64 {
         self.preview_version += 1;
         let version = self.preview_version;
-        let spreads = request.preset.mirrored || request.preset.recto_start;
         let proxy = self.proxy.clone();
         let (source, scope, preset) = (request.source.clone(), request.scope.clone(), request.preset.clone());
         std::thread::spawn(move || {
             let result = crate::export::preview(&source, &scope, &preset).map(Arc::new);
             let _ = proxy.send_event(UserEvent::Preview(version, result));
         });
+        version
+    }
+    pub(super) fn open_preview_for(&mut self, request: ExportRequest) {
+        let version = self.typeset_later(&request);
+        let spreads = request.preset.mirrored || request.preset.recto_start;
         if self.parked_form.is_none() {
             self.parked_form = self.form.take();
         }
         self.form = None;
-        self.screen = Some(Screen::Preview(Box::new(PreviewView {
-            request,
-            typeset: None,
-            error: None,
-            version,
-            zoom: 1.,
-            scroll: 0.,
-            spreads,
-            cache: HashMap::new(),
-            requested: HashSet::new(),
-            worker: None,
-            viewport: 800.,
-            total: 0.,
-            first_visible: 0,
-            warnings: Vec::new(),
-        })));
+        self.screen = Some(Screen::Preview(Box::new(PreviewView::new(request, version, spreads))));
         self.redraw();
     }
-    pub(super) fn preview_ready(&mut self, version: u64, result: Result<Arc<Typeset>, String>) {
-        let Some(Screen::Preview(view)) = &mut self.screen else { return };
-        if view.version != version {
+    /// Shows or hides the paged preview of the active chapter beside the text.
+    pub(super) fn toggle_side_preview(&mut self) {
+        // Forget the caret, so the pages go to it when the preview comes back.
+        (self.side_due, self.side_caret) = (None, None);
+        if self.side_preview.take().is_none() {
+            match self.chapter_request() {
+                Ok(request) => {
+                    let version = self.typeset_later(&request);
+                    (self.side_item, self.side_key) = (self.active_item(), self.side_key());
+                    self.side_preview = Some(Box::new(PreviewView::new(request, version, false)));
+                }
+                Err(error) => self.status = error,
+            }
+        }
+        self.redraw();
+    }
+    /// Typesets the active chapter again for the preview beside the text. The pages on screen
+    /// stay until the new ones come, unless another chapter is now the active one.
+    pub(super) fn refresh_side(&mut self) {
+        self.side_due = None;
+        if self.side_preview.is_none() {
             return;
         }
-        match result {
-            Ok(typeset) => {
-                view.warnings = typeset.warnings.clone();
-                let (sender, receiver) = mpsc::channel::<(usize, u32)>();
-                let worker = typeset.clone();
-                let proxy = self.proxy.clone();
-                std::thread::spawn(move || {
-                    while let Ok((page, q)) = receiver.recv() {
-                        // Only the newest requests matter when scrolling fast.
-                        let mut latest = (page, q);
-                        let mut skipped = Vec::new();
-                        while let Ok(next) = receiver.try_recv() {
-                            skipped.push(latest);
-                            latest = next;
-                        }
-                        for (page, q) in skipped.into_iter().chain([latest]) {
-                            if let Some(bitmap) = worker.render(page, q as f32 / 20.) {
-                                let _ = proxy.send_event(UserEvent::PreviewPage(version, page, q, Arc::new(bitmap)));
-                            }
-                        }
-                    }
-                });
-                view.worker = Some(sender);
-                view.typeset = Some(typeset);
+        // Old pages on screen and no worker: a typesetting is still under way. Wait for it rather
+        // than start another on every pause. ponytail: no cancelling, the typesetter has no way to stop.
+        let busy = self.side_preview.as_ref().is_some_and(|v| v.typeset.is_some() && v.worker.is_none());
+        if busy && self.side_item == self.active_item() {
+            self.side_due = Some(Instant::now() + SIDE_PREVIEW_PAUSE);
+            return;
+        }
+        let item = self.active_item();
+        let moved = std::mem::replace(&mut self.side_item, item.clone()) != item;
+        self.side_key = self.side_key();
+        let request = self.chapter_request();
+        let version = match &request {
+            Ok(request) => self.typeset_later(request),
+            Err(_) => {
+                self.preview_version += 1;
+                self.preview_version
             }
+        };
+        let Some(view) = &mut self.side_preview else { return };
+        view.version = version;
+        // The old worker sends pages under the old version, which are dropped: ask again once the new one comes.
+        view.worker = None;
+        view.requested.clear();
+        if moved || request.is_err() {
+            (view.typeset, view.worker, view.error, view.scroll) = (None, None, None, 0.);
+            view.cache.clear();
+            view.requested.clear();
+        }
+        match request {
+            Ok(request) => view.request = request,
             Err(error) => view.error = Some(error),
         }
         self.redraw();
     }
-    pub(super) fn preview_page(&mut self, version: u64, page: usize, q: u32, bitmap: Arc<Bitmap>) {
-        let Some(Screen::Preview(view)) = &mut self.screen else { return };
-        if view.version != version {
-            return;
+    /// What the preview beside the text shows other than the typing: the chapter's text on the
+    /// disk (a restore or reload), its title and place, the book details, presets and settings.
+    /// Word counts are left out, or every save would typeset again.
+    pub(super) fn side_key(&self) -> Option<String> {
+        let item = self.active_item()?;
+        let state = self.project.as_ref()?;
+        let epoch = self.active_id().and_then(|id| self.tabs.get(&id)).map(|t| t.disk_epoch);
+        let place = state.core.manifest.tree.leaves(crate::jw::manifest::Section::Manuscript).iter().position(|(n, _)| n.id() == item);
+        let settings = &state.core.manifest.settings;
+        Some(format!("{epoch:?} {place:?} {:?} {:?} {:?} {settings:?}", self.node_title(&item), state.core.book, state.presets))
+    }
+    /// The preview that waits for `version`: the one on the screen or the one beside the text.
+    fn preview_mut(&mut self, version: u64) -> Option<&mut PreviewView> {
+        let on_screen = match &mut self.screen {
+            Some(Screen::Preview(view)) => Some(&mut **view),
+            _ => None,
+        };
+        on_screen.into_iter().chain(self.side_preview.as_deref_mut()).find(|view| view.version == version)
+    }
+    pub(super) fn preview_ready(&mut self, version: u64, result: Result<Arc<Typeset>, String>) {
+        let proxy = self.proxy.clone();
+        let Some(view) = self.preview_mut(version) else { return };
+        match result {
+            Ok(typeset) => {
+                view.warnings = typeset.warnings.clone();
+                view.error = None;
+                // Pages of the text as it was stay on screen, as stale ones, until the new ones are drawn.
+                view.cache = view.cache.drain().map(|((page, _), bitmap)| ((page, 0), bitmap)).collect();
+                view.requested.clear();
+                view.worker = Some(page_worker(proxy, typeset.clone(), version));
+                view.typeset = Some(typeset);
+            }
+            Err(error) => {
+                view.error = Some(format!("The preview could not be made: {error}"));
+                // The pages of the last good typesetting stay; they still need drawing as they scroll in.
+                if let Some(typeset) = view.typeset.clone() {
+                    view.requested.clear();
+                    view.worker = Some(page_worker(proxy, typeset, version));
+                }
+            }
         }
+        self.redraw();
+    }
+    pub(super) fn preview_page(&mut self, version: u64, page: usize, q: u32, bitmap: Arc<Bitmap>) {
+        let Some(view) = self.preview_mut(version) else { return };
         view.cache.insert((page, q), bitmap);
         view.requested.remove(&(page, q));
         if view.cache.len() > 14 {
@@ -759,13 +879,7 @@ impl App {
                     v.scroll = (v.scroll as i32 + rows * 2).clamp(0, max.saturating_sub(1) as i32) as usize;
                 }
             }
-            Some(Screen::Preview(v)) => {
-                if self.modifiers.control_key() || self.modifiers.super_key() {
-                    v.zoom = if rows < 0 { (v.zoom * 1.1).min(4.) } else { (v.zoom / 1.1).max(0.3) };
-                } else {
-                    v.scroll = (v.scroll + rows as f32 * 40.).clamp(0., (v.total - v.viewport).max(0.));
-                }
-            }
+            Some(Screen::Preview(v)) => v.wheel(rows, self.modifiers.control_key() || self.modifiers.super_key()),
             None => {}
         }
     }
@@ -1099,12 +1213,19 @@ impl App {
             self.button(text, Rect { x: right, y, width, height: self.su(32.) }, Hit::Do(Act::Screen(act)), look, p);
             right -= self.s(6.);
         }
+        self.paint_pages(body, v, p);
+    }
+    /// The preview beside the text: the pages alone, with a line between them and the text.
+    pub(super) fn paint_side(&mut self, rect: Rect, p: Palette) {
+        let Some(mut view) = self.side_preview.take() else { return };
+        self.paint_pages(rect, &mut view, p);
+        self.renderer.fill(Rect { width: 1, ..rect }, p.border);
+        self.side_preview = Some(view);
+    }
+    fn paint_pages(&mut self, body: Rect, v: &mut PreviewView, p: Palette) {
         self.renderer.fill(body, mix(p.background, p.text, if p.light { 0.07 } else { 0.03 }));
         let Some(typeset) = v.typeset.clone() else {
-            let message = match &v.error {
-                Some(error) => format!("The preview could not be made: {error}"),
-                None => "Typesetting the book…".to_owned(),
-            };
+            let message = v.error.clone().unwrap_or_else(|| "Typesetting…".to_owned());
             self.put(&message, Rect { x: body.x + self.s(24.), y: body.y + self.s(24.), width: body.width - self.su(48.), height: self.su(30.) }, 13., if v.error.is_some() { p.danger_text() } else { p.muted }, Face::Normal, Align::Left);
             return;
         };
@@ -1134,6 +1255,11 @@ impl App {
         let row_height_pt = page_h + gap_pt;
         v.total = rows.len() as f32 * row_height_pt;
         v.viewport = body.height as f32 / k;
+        if let Some(part) = v.follow.take() {
+            // ponytail: the place in the pages is taken from the place in the text, so it is a
+            // little off near headings; ask the typesetter for the position if that matters.
+            v.scroll = part * v.total - v.viewport / 2.;
+        }
         v.scroll = v.scroll.clamp(0., (v.total - v.viewport).max(0.));
         let q = ((k * 20.).round() as u32).max(2);
         let first_row = (v.scroll / row_height_pt) as usize;
@@ -1152,8 +1278,8 @@ impl App {
                 let Some(page) = page else { continue };
                 let x = left + (slot as f32 * (page_w + 2.) * k) as i32;
                 let dest = Rect { x, y: top, width: (page_w * k) as u32, height: (page_h * k) as u32 };
-                self.renderer.shade(Rect { x: dest.x + 3, y: dest.y + 4, ..dest }, 0x000000, if p.light { 40 } else { 90 });
-                self.renderer.fill(dest, 0xffffff);
+                self.renderer.shade(Rect { x: dest.x + 3, y: dest.y + 4, ..dest }.intersect(clip), 0x000000, if p.light { 40 } else { 90 });
+                self.renderer.fill(dest.intersect(clip), 0xffffff);
                 match v.cache.get(&(*page, q)) {
                     Some(bitmap) => self.renderer.image(dest, &bitmap.pixels, bitmap.width, bitmap.height, clip),
                     None => {
@@ -1175,13 +1301,35 @@ impl App {
         // Page indicator
         let last = (v.scroll + v.viewport / 2.) / row_height_pt;
         let shown = rows.get((last as usize).min(rows.len() - 1)).and_then(|r| r[0].or(r[1])).unwrap_or(0);
-        let note = if v.warnings.is_empty() { String::new() } else { format!("  ·  {}", v.warnings[0]) };
+        let note = v.error.as_ref().or(v.warnings.first()).map(|note| format!("  ·  {note}")).unwrap_or_default();
         let label = format!("Page {} of {pages}{note}", shown + 1);
         let width = self.measure(&label, 12. * self.scale, Face::Normal).ceil() as u32 + self.su(24.);
         let chip = Rect { x: body.x + (body.width as i32 - width as i32) / 2, y: body.y + body.height as i32 - self.s(36.), width, height: self.su(26.) };
         self.renderer.shade(chip, 0x000000, 150);
         self.put(&label, chip, 12., 0xffffff, Face::Normal, Align::Center);
     }
+}
+
+/// Draws pages of a typesetting on its own thread, sent back as `PreviewPage` events under `version`.
+fn page_worker(proxy: EventLoopProxy<UserEvent>, typeset: Arc<Typeset>, version: u64) -> mpsc::Sender<(usize, u32)> {
+    let (sender, receiver) = mpsc::channel::<(usize, u32)>();
+    std::thread::spawn(move || {
+        while let Ok((page, q)) = receiver.recv() {
+            // Only the newest requests matter when scrolling fast.
+            let mut latest = (page, q);
+            let mut skipped = Vec::new();
+            while let Ok(next) = receiver.try_recv() {
+                skipped.push(latest);
+                latest = next;
+            }
+            for (page, q) in skipped.into_iter().chain([latest]) {
+                if let Some(bitmap) = typeset.render(page, q as f32 / 20.) {
+                    let _ = proxy.send_event(UserEvent::PreviewPage(version, page, q, Arc::new(bitmap)));
+                }
+            }
+        }
+    });
+    sender
 }
 
 /// Differences between the review comments of two states, as lines with a `+`, `-` or `~` sign.

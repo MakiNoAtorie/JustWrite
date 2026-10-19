@@ -7,20 +7,44 @@ const CP1252: [char; 32] = [
     '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
 ];
 
-/// Decodes a text file: UTF-8 (with or without a byte-order mark), UTF-16 with one, or else
-/// Windows-1252, which is what most old word processors wrote.
+/// Decodes a text file: UTF-8 (with or without a byte-order mark), UTF-16 (with one, or with the
+/// zero bytes of mostly Latin text), or else Windows-1252, which is what most old word processors wrote.
 pub fn decode(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return String::from_utf8_lossy(rest).into_owned();
     }
+    let utf16 = |rest: &[u8], little: bool| {
+        let units: Vec<u16> = rest.chunks_exact(2).map(|c| if little { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16_lossy(&units)
+    };
     for (bom, little) in [([0xFF, 0xFE], true), ([0xFE, 0xFF], false)] {
         if let Some(rest) = bytes.strip_prefix(&bom) {
-            let units: Vec<u16> = rest.chunks_exact(2).map(|c| if little { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
-            return String::from_utf16_lossy(&units);
+            return utf16(rest, little);
+        }
+    }
+    // ponytail: zero bytes on one side of most units means UTF-16; text in a non-Latin script
+    // without a byte-order mark is not recognised.
+    let zeros = |side: usize| bytes.iter().skip(side).step_by(2).filter(|b| **b == 0).count();
+    if bytes.len() >= 2 && bytes.len() % 2 == 0 {
+        let units = bytes.len() / 2;
+        if zeros(1) * 2 > units && zeros(0) * 8 < units {
+            return utf16(bytes, true);
+        }
+        if zeros(0) * 2 > units && zeros(1) * 8 < units {
+            return utf16(bytes, false);
         }
     }
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_owned(),
+        // A UTF-8 file with a stray bad byte stays UTF-8.
+        Err(_) if {
+            let lossy = String::from_utf8_lossy(bytes);
+            let bad = lossy.chars().filter(|c| *c == char::REPLACEMENT_CHARACTER).count();
+            lossy.chars().filter(|c| !c.is_ascii() && *c != char::REPLACEMENT_CHARACTER).count() > bad
+        } =>
+        {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
         Err(_) => bytes
             .iter()
             .map(|&b| match b {
@@ -42,7 +66,8 @@ pub enum Paragraphs {
 }
 
 fn lines_of(text: &str) -> Vec<&str> {
-    text.lines().collect()
+    // Old Mac files end their lines with a carriage return alone.
+    if text.contains('\r') && !text.contains('\n') { text.split_terminator('\r').collect() } else { text.lines().collect() }
 }
 
 /// `_italic_` becomes `*italic*`; underscores inside words are left alone.
@@ -131,17 +156,34 @@ fn finish_line(text: &str) -> RawPara {
 
 /// Inline Markdown to the prose subset: emphasis stays, links keep their text, the rest goes.
 fn inline(line: &str) -> String {
+    // A literal backslash is `\\` here; the prose writes it doubled only before a `*`.
+    let marked = markup(line);
+    let mut out = String::with_capacity(marked.len());
+    let mut rest = marked.as_str();
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let run = rest[at..].len() - rest[at..].trim_start_matches('\\').len();
+        rest = &rest[at + run..];
+        out.push_str(&"\\".repeat(if rest.starts_with('*') { run } else { run.div_ceil(2) }));
+    }
+    out.push_str(rest);
+    out.replace(LITERAL_UNDERSCORE, "_")
+}
+/// A Markdown `\_` while the line is read.
+const LITERAL_UNDERSCORE: char = '\u{10FFFD}';
+fn markup(line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
     while i < chars.len() {
         match chars[i] {
             '\\' if i + 1 < chars.len() => {
-                // `\*` and `\\` keep their escape; other escapes are just the character.
+                // `\*` and `\\` keep their escape; other escapes are just the character. `\_` is
+                // held aside so it does not become emphasis.
                 if matches!(chars[i + 1], '*' | '\\') {
                     out.push('\\');
                 }
-                out.push(chars[i + 1]);
+                out.push(if chars[i + 1] == '_' { LITERAL_UNDERSCORE } else { chars[i + 1] });
                 i += 2;
             }
             '!' if chars.get(i + 1) == Some(&'[') => {
@@ -157,7 +199,7 @@ fn inline(line: &str) -> String {
                 let rest: String = chars[i..].iter().collect();
                 if let Some(mid) = rest.find("](") {
                     if let Some(end) = rest[mid..].find(')') {
-                        out.push_str(&inline(&rest[1..mid]));
+                        out.push_str(&markup(&rest[1..mid]));
                         i += rest[..mid + end + 1].chars().count();
                         continue;
                     }
@@ -297,11 +339,12 @@ pub fn read_markdown(text: &str) -> Raw {
             }
             continue;
         }
-        // List markers are dropped; the text stays.
+        // A list item is a paragraph of its own. Bullets go; a number ("1984. The year") or a
+        // dash (dialogue in Spanish) may be the prose itself, so it stays.
         let mut body = trimmed;
         let after_digits = body.trim_start_matches(|c: char| c.is_ascii_digit());
         let mut item = false;
-        if body.starts_with(['-', '+']) && body[1..].starts_with(' ') {
+        if body.starts_with('+') && body[1..].starts_with(' ') {
             flush(&mut current, &mut raw.paras);
             body = body[1..].trim_start();
             item = true;
@@ -309,9 +352,8 @@ pub fn read_markdown(text: &str) -> Raw {
             flush(&mut current, &mut raw.paras);
             body = body[2..].trim_start();
             item = true;
-        } else if after_digits.len() < body.len() && after_digits.starts_with(". ") {
+        } else if body.starts_with("- ") || after_digits.len() < body.len() && after_digits.starts_with(". ") {
             flush(&mut current, &mut raw.paras);
-            body = after_digits[2..].trim_start();
             item = true;
         }
         if !current.is_empty() {
@@ -353,6 +395,9 @@ mod tests {
         assert_eq!(decode(b"\xFE\xFF\x00h\x00i"), "hi");
         assert_eq!(decode("café — “x”".as_bytes()), "café — “x”");
         assert_eq!(decode(b"caf\xe9 \x97 \x93x\x94"), "café — “x”");
+        assert_eq!(decode(b"h\x00i\x00 \x00"), "hi ");
+        assert_eq!(decode(b"\x00h\x00i"), "hi");
+        assert_eq!(decode("café — señor".bytes().chain([0xFF]).collect::<Vec<u8>>().as_slice()), "café — señor\u{FFFD}");
     }
 
     #[test]
@@ -382,11 +427,18 @@ mod tests {
         assert_eq!(t[3], "#");
         assert_eq!(t[4], "Next *scene* starts.");
         assert_eq!(t[5], "H1:Chapter Two");
-        assert_eq!(t[6], "not a list");
+        assert_eq!(t[6], "- not a list");
         assert_eq!(t[7], "> quoted <");
         assert!(t[8].contains(notes::OPEN) && t[8].contains("remember this") && t[8].ends_with("End \\* star."), "{:?}", t[8]);
         // A closed heading is a scene name only right after a break.
         assert_eq!(texts(&read_markdown("a\n\n***\n\n## The storm ##\n\nb\n\n## Two ##\n")), ["a", "#", "## The storm ##", "b", "H2:Two"]);
+    }
+
+    #[test]
+    fn markdown_keeps_backslashes_numbers_and_dashes() {
+        let t = texts(&read_markdown("C:\\\\dir and \\\\*not* and \\\\\\*\n\n1984. The year it began.\n\n- Hola, dijo.\n\n+ bullet\n"));
+        assert_eq!(t, ["C:\\dir and \\\\*not* and \\\\\\*", "1984. The year it began.", "- Hola, dijo.", "bullet"]);
+        assert_eq!(texts(&read_plain("one\rtwo\r", Paragraphs::Auto)), ["one", "two"]);
     }
 
     #[test]

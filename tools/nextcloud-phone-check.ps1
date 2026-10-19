@@ -11,5 +11,9 @@ $env:JUSTWRITE_TEST_USER = $User
 $env:JUSTWRITE_TEST_PROJECT = if ($Project) { $Project } else { $null }
 $secure = Read-Host "App password" -AsSecureString
 $env:JUSTWRITE_TEST_PASSWORD = [System.Net.NetworkCredential]::new("", $secure).Password
-cargo test --lib a_real_nextcloud_takes_the_phone -- --ignored --nocapture
-$env:JUSTWRITE_TEST_PASSWORD = $null
+try {
+    cargo test --lib a_real_nextcloud_takes_the_phone -- --ignored --nocapture
+} finally {
+    # Also when cargo is stopped with Ctrl+C.
+    $env:JUSTWRITE_TEST_PASSWORD = $null
+}

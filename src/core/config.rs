@@ -63,6 +63,9 @@ pub struct Settings {
     pub preview_flush: bool,
     #[serde(skip)]
     pub preview_justify: bool,
+    /// What [`Settings::parse`] set back to its default, one line per entry, for the program to show.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -98,49 +101,85 @@ impl Default for Settings {
             preview_indent: 0,
             preview_flush: true,
             preview_justify: false,
+            warnings: Vec::new(),
         }
     }
 }
 impl Settings {
+    /// Reads `settings.toml`. Only a file that is not TOML at all is an error: an entry with a bad
+    /// value, an unknown keymap command or a broken shortcut keeps its default, the rest of the
+    /// file is kept, and each such entry is listed in `warnings`.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let mut settings: Self = toml::from_str(text).map_err(|e| e.to_string())?;
-        if !["light", "dark", "system"].contains(&settings.theme.as_str()) {
-            return Err("Theme must be light, dark or system".into());
+        let table: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut warnings = Vec::new();
+        // The defaults as a missing key gives them, then each entry of the file on top, alone.
+        let empty: Self = toml::from_str("").expect("Defaults deserialize");
+        let mut base: toml::Table = toml::from_str(&empty.serialize()).expect("Defaults round-trip");
+        let mut settings = empty;
+        for (key, value) in &table {
+            if key == "keymap" {
+                continue;
+            }
+            let mut trial = base.clone();
+            trial.insert(key.clone(), value.clone());
+            match toml::Value::Table(trial).try_into::<Self>().map_err(|e| e.message().to_owned()).and_then(|s| s.problem().map_or(Ok(s), Err)) {
+                Ok(parsed) => {
+                    base.insert(key.clone(), value.clone());
+                    settings = parsed;
+                }
+                Err(error) => warnings.push(format!("{key}: {error}")),
+            }
         }
-        if !(10.0..=48.0).contains(&settings.font_size) || !settings.font_size.is_finite() {
-            return Err("Font size must be between 10 and 48".into());
+        settings.keymap = BTreeMap::new();
+        if let Some(keymap) = table.get("keymap") {
+            match keymap.as_table() {
+                Some(keymap) => settings.keymap = super::commands::checked_keymap(keymap, &mut warnings),
+                None => warnings.push("keymap: not a table".into()),
+            }
         }
-        if settings
+        settings.warnings = warnings;
+        Ok(settings)
+    }
+    /// The first value out of range, if any; the keymap is checked on its own.
+    fn problem(&self) -> Option<String> {
+        if !["light", "dark", "system"].contains(&self.theme.as_str()) {
+            return Some("Theme must be light, dark or system".into());
+        }
+        if !(10.0..=48.0).contains(&self.font_size) || !self.font_size.is_finite() {
+            return Some("Font size must be between 10 and 48".into());
+        }
+        if self
             .max_width
             .is_some_and(|w| !w.is_finite() || !(240.0..=10000.0).contains(&w))
         {
-            return Err("Maximum width must be between 240 and 10000 pixels".into());
+            return Some("Maximum width must be between 240 and 10000 pixels".into());
         }
-        if settings.accent.len() != 7
-            || !settings.accent.starts_with('#')
-            || u32::from_str_radix(&settings.accent[1..], 16).is_err()
+        if self.accent.len() != 7
+            || !self.accent.starts_with('#')
+            || u32::from_str_radix(&self.accent[1..], 16).is_err()
         {
-            return Err("Accent must be a hex color, such as #d9aa72".into());
+            return Some("Accent must be a hex color, such as #d9aa72".into());
         }
-        if !(1.0..=3.0).contains(&settings.line_height) || !settings.line_height.is_finite() {
-            return Err("Line height must be between 1.0 and 3.0".into());
+        if !(1.0..=3.0).contains(&self.line_height) || !self.line_height.is_finite() {
+            return Some("Line height must be between 1.0 and 3.0".into());
         }
-        if !(1..=60).contains(&settings.repack_minutes) {
-            return Err("The file is saved every 1 to 60 minutes".into());
+        if !(0.0..=2.0).contains(&self.paragraph_gap) {
+            return Some("Space between paragraphs must be between 0 and 2 lines".into());
         }
-        super::notes::Marker::new(&settings.note_marker)?;
-        if !settings.note_color.is_empty()
-            && (settings.note_color.len() != 7
-                || !settings.note_color.starts_with('#')
-                || u32::from_str_radix(&settings.note_color[1..], 16).is_err())
+        if !(1..=60).contains(&self.repack_minutes) {
+            return Some("The file is saved every 1 to 60 minutes".into());
+        }
+        if let Err(error) = super::notes::Marker::new(&self.note_marker) {
+            return Some(error);
+        }
+        if !self.note_color.is_empty()
+            && (self.note_color.len() != 7
+                || !self.note_color.starts_with('#')
+                || u32::from_str_radix(&self.note_color[1..], 16).is_err())
         {
-            return Err("Note colour must be a hex colour such as #8a8175, or empty".into());
+            return Some("Note colour must be a hex colour such as #8a8175, or empty".into());
         }
-        for shortcut in settings.keymap.values() {
-            super::commands::parse_shortcut(shortcut)?;
-        }
-        super::commands::prune_defaults(&mut settings.keymap);
-        Ok(settings)
+        None
     }
     pub fn serialize(&self) -> String {
         toml::to_string_pretty(self).expect("Serialize validated settings")
@@ -218,7 +257,11 @@ mod tests {
         assert!(parsed.max_width.is_none());
         assert_eq!(parsed.keymap["bold"], "Ctrl+Alt+B");
         settings.accent = "invalid".into();
-        assert!(Settings::parse(&settings.serialize()).is_err());
+        settings.font_size = 22.;
+        let parsed = Settings::parse(&settings.serialize()).unwrap();
+        assert_eq!((parsed.accent.as_str(), parsed.font_size), (Settings::default().accent.as_str(), 22.));
+        assert_eq!(parsed.warnings.len(), 1, "{:?}", parsed.warnings);
+        assert!(Settings::parse("font_size = ").is_err(), "not TOML");
         let session = Session {
             project: Some(PathBuf::from("C:/notes/novel.jw")),
             split: Some(SessionSplit::Split {
@@ -246,5 +289,21 @@ mod tests {
             Some(SessionSplit::Split { down: false, .. })
         ));
         assert!(!source.contains("editor_font"));
+    }
+    #[test]
+    fn one_bad_entry_keeps_the_rest_and_a_chosen_shortcut_wins() {
+        let text = "theme = \"purple\"\nparagraph_gap = 1.5\nfont_size = \"big\"\n[keymap]\nexport = \"Ctrl+B\"\nitalics = \"Ctrl+K\"\nsave = \"Ctrl+Ctrl+S\"\nfont_larger = \"Ctrl+Plus\"\n";
+        let s = Settings::parse(text).unwrap();
+        assert_eq!((s.theme.as_str(), s.paragraph_gap, s.font_size), ("dark", 1.5, 18.));
+        assert_eq!(s.warnings.len(), 4, "{:?}", s.warnings);
+        assert_eq!(s.keymap.get("export").map(String::as_str), Some("Ctrl+B"));
+        assert_eq!(s.keymap.get("bold").map(String::as_str), Some(""), "Bold loses Ctrl+B");
+        assert!(!s.keymap.contains_key("italics") && !s.keymap.contains_key("save"));
+        use super::super::commands::{resolve, Command};
+        assert_eq!(resolve("b", true, false, false, &s.keymap), Some(Command::Export));
+        assert_eq!(resolve("+", true, true, false, &s.keymap), Some(Command::FontLarger));
+        let max_width_off = Settings::parse("max_width = 300.0\n").unwrap();
+        assert_eq!(max_width_off.max_width, Some(300.));
+        assert_eq!(Settings::parse("").unwrap().max_width, None, "a missing key gives what it gave before");
     }
 }

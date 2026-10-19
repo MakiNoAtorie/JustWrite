@@ -32,6 +32,9 @@ pub struct BookDetails {
     pub about_author: String,
     /// Replaces the generated copyright page when not empty.
     pub copyright_page: String,
+    /// Fields written by newer versions; kept on save.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 impl BookDetails {
     /// The name printed on the title page: pen name, else legal name.
@@ -52,8 +55,21 @@ impl BookDetails {
             self.display_title(project_title).to_uppercase()
         }
     }
-    pub fn parse(bytes: &[u8]) -> Self {
-        serde_json::from_slice(bytes).unwrap_or_default()
+    /// `None` when the file is not a JSON object. A field of the wrong type (`"isbn": 123`) is
+    /// read as text, so one bad field does not cost the others.
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        use serde_json::{Map, Value};
+        let mut map: Map<String, Value> = serde_json::from_slice(bytes).ok()?;
+        let fits = |key: &str, value: &Value| serde_json::from_value::<Self>(Value::Object(Map::from_iter([(key.to_owned(), value.clone())]))).is_ok();
+        for key in map.keys().cloned().collect::<Vec<_>>() {
+            if fits(&key, &map[&key]) {
+                continue;
+            }
+            if let Some(value) = map.remove(&key).filter(|v| !v.is_null()) {
+                map.insert(key, Value::String(value.to_string()));
+            }
+        }
+        serde_json::from_value(Value::Object(map)).ok()
     }
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("serialize book details")
@@ -105,7 +121,11 @@ mod tests {
         assert!(t.starts_with("Copyright © 2026 Jane Doe") && t.contains("ISBN 978-1"));
         b.copyright_page = "Custom".into();
         assert_eq!(b.copyright_text("T", 2026), "Custom");
-        assert_eq!(BookDetails::parse(b"nonsense"), BookDetails::default());
-        assert_eq!(BookDetails::parse(b.to_json().as_bytes()), b);
+        assert_eq!(BookDetails::parse(b"nonsense"), None);
+        assert_eq!(BookDetails::parse(b.to_json().as_bytes()), Some(b));
+        // A wrong type in one field keeps the rest, and fields from newer versions are kept.
+        let odd = BookDetails::parse(br#"{"isbn": 123, "pen_name": "Ann", "subtitle": null, "future": [1]}"#).unwrap();
+        assert_eq!((odd.isbn.as_str(), odd.pen_name.as_str()), ("123", "Ann"));
+        assert!(odd.to_json().contains("\"future\""));
     }
 }

@@ -20,12 +20,38 @@ pub const PULL: Duration = Duration::from_secs(60);
 // Tune from real use: each upload sends the whole `.jw`.
 pub const QUIET: Duration = Duration::from_secs(20);
 
+/// The secret-store entry that keeps the Google client secret, out of `settings.toml`.
+const GOOGLE_SECRET: &str = "google-client-secret";
+
 impl App {
     fn cloud_ids(&self) -> Ids {
+        // A secret still in settings.toml (from before the secret store) is used until it moves.
+        let legacy = self.settings.google_client_secret.trim();
+        let google_secret = if legacy.is_empty() {
+            platform::secret(GOOGLE_SECRET).ok().and_then(|e| e.get_password().ok()).unwrap_or_default()
+        } else {
+            legacy.to_owned()
+        };
         Ids {
             onedrive: self.settings.onedrive_client_id.trim().to_owned(),
             google: self.settings.google_client_id.trim().to_owned(),
-            google_secret: self.settings.google_client_secret.trim().to_owned(),
+            google_secret: google_secret.trim().to_owned(),
+        }
+    }
+    /// Puts a Google client secret into the system's secret store and takes it out of the
+    /// settings. Where the store fails, it stays in the settings as before.
+    pub(super) fn store_google_secret(&mut self, secret: &str) {
+        let mut s = self.settings.clone();
+        match platform::secret(GOOGLE_SECRET).and_then(|e| e.set_password(secret).map_err(|e| e.to_string())) {
+            Ok(()) => s.google_client_secret.clear(),
+            Err(error) => {
+                s.google_client_secret = secret.to_owned();
+                self.status = format!("The client secret stays in the settings file: {error}");
+            }
+        }
+        if s.google_client_secret != self.settings.google_client_secret {
+            self.adopt(s);
+            self.save_settings();
         }
     }
     /// Runs cloud work on a worker thread, one at a time. Returns whether it started.
@@ -34,6 +60,10 @@ impl App {
             return false;
         }
         self.cloud_busy = true;
+        let legacy = self.settings.google_client_secret.trim().to_owned();
+        if !legacy.is_empty() {
+            self.store_google_secret(&legacy);
+        }
         let (proxy, data, ids) = (self.proxy.clone(), platform::data_directory(), self.cloud_ids());
         std::thread::spawn(move || {
             let _ = proxy.send_event(UserEvent::Cloud(work(&data, &ids)));
@@ -98,7 +128,7 @@ impl App {
                     page("4. Create an OAuth client", "https://console.cloud.google.com/auth/clients"),
                     step("In step 4: application type “Desktop app”. Copy the client ID and the client secret and paste them here."),
                     Field::text("google_client_id", "Client ID", &s.google_client_id),
-                    Field::text("google_client_secret", "Client secret", &s.google_client_secret),
+                    Field::text("google_client_secret", "Client secret", "").hint(if self.cloud_ids().google_secret.is_empty() { "Kept in the system's secret store" } else { "Stored; paste a new one to replace it" }),
                     step("At the sign-in Google may say it has not verified the app: choose Advanced, then “Go to JustWrite”."),
                     page("Google's guide", "https://developers.google.com/workspace/drive/api/quickstart/python#set-up-environment"),
                 ],
@@ -115,6 +145,8 @@ impl App {
     }
     /// Links the open project to the cloud folder and uploads it.
     pub(super) fn cloud_save(&mut self) {
+        // The snapshot reads the files: write the open tabs first, so it holds what is uploaded.
+        self.flush_tabs();
         let Some(state) = &mut self.project else { return };
         let jw = state.core.path.clone();
         // Two computers are compared from the newest snapshot both have: make sure there is one.

@@ -316,7 +316,8 @@ impl Preset {
         clamp(&mut self.margin_bottom, 0.0, h / 3.0);
         clamp(&mut self.margin_inside, 0.0, w / 3.0);
         clamp(&mut self.margin_outside, 0.0, w / 3.0);
-        clamp(&mut self.gutter, 0.0, 1.5);
+        // The gutter leaves at least a sixth of the page for the text.
+        clamp(&mut self.gutter, 0.0, (w - self.margin_inside - self.margin_outside - w / 6.0).min(1.5));
         clamp(&mut self.bleed, 0.0, 0.5);
         clamp(&mut self.font_size, 6.0, 40.0);
         clamp(&mut self.line_spacing, 0.8, 4.0);
@@ -624,15 +625,18 @@ pub fn rounded_words(n: u64, language: Language) -> String {
         1000..=9999 => 500,
         _ => 1000,
     };
-    let rounded = ((n + step / 2) / step * step).max(step);
+    // An empty book is not "about 100 words".
+    let rounded = ((n + step / 2) / step * step).max(if n == 0 { 0 } else { step });
     let (about, words, separator) = match language {
         Language::English => ("about", "words", ','),
         Language::Spanish => ("unas", "palabras", '.'),
     };
     let digits = rounded.to_string();
     let mut grouped = String::new();
+    // Spanish style writes four-digit numbers without a separator (4500, 12.000).
+    let group = language == Language::English || digits.len() > 4;
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if group && i > 0 && (digits.len() - i) % 3 == 0 {
             grouped.push(separator);
         }
         grouped.push(c);

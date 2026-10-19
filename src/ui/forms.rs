@@ -145,6 +145,8 @@ pub struct Form {
     /// Index of the first field drawn.
     pub scroll: usize,
     pub caret: Option<usize>,
+    /// Where a selection in the focused field started; the caret is its other end.
+    pub anchor: Option<usize>,
     pub note: String,
     pub submit: Option<String>,
     /// More footer buttons: caption and identifier.
@@ -171,6 +173,7 @@ impl Form {
             focus: 0,
             scroll: 0,
             caret: None,
+            anchor: None,
             note: String::new(),
             submit: Some("OK".into()),
             buttons: Vec::new(),
@@ -232,11 +235,22 @@ impl Form {
     }
     pub fn number(&self, key: &str) -> f32 {
         let Some(field) = self.get(key) else { return 0. };
-        let (min, max) = match field.control {
-            Control::Number { min, max, .. } => (min, max),
-            _ => (f32::MIN, f32::MAX),
+        let (min, max, decimals) = match field.control {
+            Control::Number { min, max, decimals, .. } => (min, max, decimals),
+            _ => (f32::MIN, f32::MAX, u8::MAX),
         };
-        field.text.trim().replace(',', ".").parse::<f32>().ok().filter(|v| v.is_finite()).map_or(min, |v| v.clamp(min, max))
+        // In a whole number a comma groups thousands ("80,000"); otherwise it is a decimal comma.
+        let text = if decimals == 0 { field.text.trim().replace(',', "") } else { field.text.trim().replace(',', ".") };
+        text.parse::<f32>().ok().filter(|v| v.is_finite()).map_or(min, |v| (if decimals == 0 { v.round() } else { v }).clamp(min, max))
+    }
+    /// A message for the first shown number field whose text is not a number, as typed.
+    pub fn invalid_number(&self) -> Option<String> {
+        (0..self.fields.len()).filter(|i| self.shown(*i)).map(|i| &self.fields[i]).find_map(|f| {
+            let Control::Number { decimals, .. } = f.control else { return None };
+            let text = if decimals == 0 { f.text.trim().replace(',', "") } else { f.text.trim().replace(',', ".") };
+            let bad = text.parse::<f32>().ok().is_none_or(|v| !v.is_finite());
+            bad.then(|| format!("“{}” needs a number.", f.label))
+        })
     }
     pub fn set_text(&mut self, key: &str, value: &str) {
         if let Some(f) = self.fields.iter_mut().find(|f| f.key == key) {
@@ -285,6 +299,7 @@ impl Form {
     pub fn set_focus(&mut self, index: usize) {
         self.focus = index;
         self.caret = None;
+        self.anchor = None;
         self.dropdown = None;
         self.reveal();
     }
@@ -322,7 +337,49 @@ impl Form {
         let f = self.fields.get_mut(self.focus)?;
         f.typed().then_some(f)
     }
+    /// The caret as a char offset; `None` in `caret` means the end.
+    fn caret_at(&self, text: &str) -> usize {
+        let len = text.chars().count();
+        self.caret.unwrap_or(len).min(len)
+    }
+    fn place_caret(&mut self, at: usize, len: usize) {
+        self.caret = (at < len).then_some(at);
+    }
+    /// The selected chars of the focused field, start before end; none when nothing is selected.
+    pub fn selection(&self) -> Option<Range<usize>> {
+        let field = self.fields.get(self.focus).filter(|f| f.typed())?;
+        let len = field.text.chars().count();
+        let (a, b) = (self.anchor?.min(len), self.caret_at(&field.text));
+        (a != b).then(|| a.min(b)..a.max(b))
+    }
+    pub fn selected_text(&self) -> Option<String> {
+        let range = self.selection()?;
+        let field = self.fields.get(self.focus)?;
+        Some(field.text.chars().skip(range.start).take(range.len()).collect())
+    }
+    pub fn select_all(&mut self) {
+        if self.fields.get(self.focus).is_some_and(Field::typed) {
+            self.anchor = Some(0);
+            self.caret = None;
+        }
+    }
+    /// Removes the selected text; returns whether there was any.
+    fn delete_selection(&mut self) -> bool {
+        let Some(range) = self.selection() else {
+            self.anchor = None;
+            return false;
+        };
+        self.anchor = None;
+        let Some(field) = self.focused_text() else { return false };
+        let bytes: Vec<usize> = field.text.char_indices().map(|(i, _)| i).chain([field.text.len()]).collect();
+        field.text.replace_range(bytes[range.start]..bytes[range.end], "");
+        let len = field.text.chars().count();
+        self.place_caret(range.start, len);
+        self.note.clear();
+        true
+    }
     pub fn type_text(&mut self, text: &str) {
+        self.delete_selection();
         let caret = self.caret;
         let Some(field) = self.focused_text() else { return };
         let multiline = matches!(field.control, Control::Area(_));
@@ -338,31 +395,63 @@ impl Form {
         self.caret = (moved < len + text.chars().count()).then_some(moved);
         self.note.clear();
     }
+    /// Deletes the selection, or the letter (with its accents) before or after the caret.
     pub fn backspace(&mut self, forward: bool) {
+        if self.delete_selection() {
+            return;
+        }
         let caret = self.caret;
         let Some(field) = self.focused_text() else { return };
         let len = field.text.chars().count();
         let at = caret.unwrap_or(len).min(len);
-        let (from, to) = if forward { (at, (at + 1).min(len)) } else { (at.saturating_sub(1), at) };
+        let other = grapheme_step(&field.text, at, forward);
+        let (from, to) = (at.min(other), at.max(other));
         if from == to {
             return;
         }
         let bytes: Vec<usize> = field.text.char_indices().map(|(i, _)| i).chain([field.text.len()]).collect();
         field.text.replace_range(bytes[from]..bytes[to], "");
-        self.caret = (from < len - 1).then_some(from);
+        let len = field.text.chars().count();
+        self.place_caret(from, len);
         self.note.clear();
     }
-    pub fn caret_move(&mut self, delta: i32, edge: Option<bool>) {
-        let caret = self.caret;
-        let Some(field) = self.focused_text() else { return };
-        let len = field.text.chars().count();
-        let at = caret.unwrap_or(len).min(len);
-        let target = match edge {
-            Some(true) => 0,
-            Some(false) => len,
-            None => (at as i32 + delta).clamp(0, len as i32) as usize,
+    /// Moves the caret by `delta` letters, or to the start (`Some(true)`) or end of the line
+    /// (the whole text in a one-line field). With `extend` the selection follows.
+    pub fn caret_move(&mut self, delta: i32, edge: Option<bool>, extend: bool) {
+        let Some(field) = self.fields.get(self.focus).filter(|f| f.typed()) else { return };
+        let text = field.text.clone();
+        let len = text.chars().count();
+        let at = self.caret_at(&text);
+        let (start, end) = line_bounds(&text, at);
+        let target = match (edge, self.selection()) {
+            (Some(true), _) => start,
+            (Some(false), _) => end,
+            // Left or Right on a selection goes to its edge.
+            (None, Some(range)) if !extend => if delta < 0 { range.start } else { range.end },
+            (None, _) => (0..delta.unsigned_abs()).fold(at, |at, _| grapheme_step(&text, at, delta > 0)),
         };
-        self.caret = (target < len).then_some(target);
+        self.anchor = if extend { self.anchor.or(Some(at)) } else { None };
+        self.place_caret(target, len);
+    }
+    /// Up or Down in a multi-line field: the same column of the line above or below, or the
+    /// start or end of the text from the first or last line.
+    pub fn caret_line(&mut self, down: bool, extend: bool) {
+        let Some(field) = self.fields.get(self.focus).filter(|f| f.typed()) else { return };
+        let text = field.text.clone();
+        let len = text.chars().count();
+        let at = self.caret_at(&text);
+        let (start, end) = line_bounds(&text, at);
+        let column = at - start;
+        let target = if down {
+            if end == len { len } else { let (s, e) = line_bounds(&text, end + 1); (s + column).min(e) }
+        } else if start == 0 {
+            0
+        } else {
+            let (s, e) = line_bounds(&text, start - 1);
+            (s + column).min(e)
+        };
+        self.anchor = if extend { self.anchor.or(Some(at)) } else { None };
+        self.place_caret(target, len);
     }
     pub fn step(&mut self, index: usize, direction: i32) {
         let value = self.fields.get(index).map(|f| f.text.clone()).unwrap_or_default();
@@ -382,6 +471,26 @@ impl Form {
     }
 }
 
+/// The char offset one letter (a grapheme: a base and its accents, an emoji) before or after `at`.
+pub(crate) fn grapheme_step(text: &str, at: usize, forward: bool) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    let byte = text.char_indices().nth(at).map_or(text.len(), |(i, _)| i);
+    let next = if forward {
+        text[byte..].graphemes(true).next().map_or(byte, |g| byte + g.len())
+    } else {
+        text[..byte].grapheme_indices(true).next_back().map_or(0, |(i, _)| i)
+    };
+    text[..next].chars().count()
+}
+/// The char offsets where the line holding `at` starts and ends (before its `\n`).
+fn line_bounds(text: &str, at: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let at = at.min(chars.len());
+    let start = chars[..at].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1);
+    let end = chars[at..].iter().position(|c| *c == '\n').map_or(chars.len(), |i| at + i);
+    (start, end)
+}
+const WINDOW_THEMES: [&str; 3] = ["light", "dark", "system"];
 const PAGED: &[usize] = &[2, 3];
 const PDF_ONLY: &[usize] = &[3];
 const EPUB_ONLY: &[usize] = &[4];
@@ -649,11 +758,21 @@ impl App {
 
     pub(super) fn open_settings(&mut self) {
         let s = self.settings.clone();
-        let accent = super::gui::ACCENTS.iter().position(|a| *a == s.accent_color()).unwrap_or(0);
+        // A value from settings.toml that is not among the choices shows as an extra one and is kept.
+        let mut accents = labels(&["Amber", "Orange", "Red", "Pink", "Violet", "Blue", "Teal", "Green"]);
+        let accent = super::gui::ACCENTS.iter().position(|a| *a == s.accent_color()).unwrap_or_else(|| {
+            accents.push(format!("Custom ({})", s.accent));
+            accents.len() - 1
+        });
+        let mut themes = labels(&["Light", "Dark", "System"]);
+        let theme = WINDOW_THEMES.iter().position(|t| *t == s.theme).unwrap_or_else(|| {
+            themes.push(s.theme.clone());
+            themes.len() - 1
+        });
         let fields = vec![
             Field::heading("Appearance"),
-            Field::choice("theme", "Theme", labels(&["Light", "Dark", "System"]), ["light", "dark", "system"].iter().position(|t| *t == s.theme).unwrap_or(1)),
-            Field::choice("accent", "Accent colour", labels(&["Amber", "Orange", "Red", "Pink", "Violet", "Blue", "Teal", "Green"]), accent),
+            Field::choice("theme", "Theme", themes, theme),
+            Field::choice("accent", "Accent colour", accents, accent),
             Field::button("font:interface_font", "Interface font", &s.interface_font),
             Field::heading("Writing"),
             Field::button("font:editor_font", "Editor font", &s.editor_font),
@@ -679,7 +798,6 @@ impl App {
             Field::heading("Cloud"),
             Field::text("onedrive_client_id", "OneDrive client id", &s.onedrive_client_id).hint("From your app registration in Microsoft Entra"),
             Field::text("google_client_id", "Google client id", &s.google_client_id).hint("From a Desktop app OAuth client in Google Cloud"),
-            Field::text("google_client_secret", "Google client secret", &s.google_client_secret),
         ];
         let form = Form::new(FormKind::Settings, "Settings", fields).no_submit().width(620.);
         self.open_form(form);
@@ -688,14 +806,24 @@ impl App {
     /// Applies the settings form as it stands.
     fn apply_settings_form(&mut self) {
         let Some(form) = self.form.as_ref() else { return };
+        // A number half typed or wiped is not applied as the smallest value.
+        if let Some(message) = form.invalid_number() {
+            self.form_note(&message);
+            return;
+        }
         let mut s = self.settings.clone();
-        s.theme = ["light", "dark", "system"][form.choice("theme").min(2)].into();
-        s.accent = format!("#{:06x}", super::gui::ACCENTS[form.choice("accent").min(7)]);
+        if let Some(theme) = WINDOW_THEMES.get(form.choice("theme")) {
+            s.theme = (*theme).into();
+        }
+        if let Some(accent) = super::gui::ACCENTS.get(form.choice("accent")) {
+            s.accent = format!("#{accent:06x}");
+        }
         s.font_size = form.number("font_size");
         s.line_height = form.number("line_height");
         s.paragraph_gap = form.number("paragraph_gap");
         let width = form.number("max_width");
-        s.max_width = (width >= 240.).then_some(width);
+        // Narrower than 240 px is too narrow to write in: anything but 0 is at least that.
+        s.max_width = (width > 0.).then_some(width.max(240.));
         s.typewriter = form.on("typewriter");
         s.show_markers = form.on("show_markers");
         s.spellcheck = form.on("spellcheck");
@@ -710,9 +838,8 @@ impl App {
         s.repack_minutes = form.number("repack_minutes") as u32;
         s.onedrive_client_id = form.text("onedrive_client_id");
         s.google_client_id = form.text("google_client_id");
-        s.google_client_secret = form.text("google_client_secret");
         let old = self.marker();
-        match Settings::parse(&s.serialize()) {
+        match Settings::parse(&s.serialize()).and_then(|p| p.warnings.first().cloned().map_or(Ok(p), Err)) {
             Ok(parsed) => {
                 let new = parsed.marker();
                 let hide_changed = parsed.hide_notes != self.settings.hide_notes;
@@ -981,13 +1108,24 @@ impl App {
     fn build_export_form(&self, preset: &Preset, preset_index: usize, source: usize, snapshot: usize, scope: usize, old: Option<&Form>) -> Form {
         let state = self.project.as_ref().expect("project is open");
         let presets = state.presets.all();
+        // Every line's snapshots; those of other lines say which line they are on.
+        let current = state.history.current_line();
         let snapshots: Vec<(String, String)> = state
             .history
-            .on_line(state.history.current_line())
-            .map(|m| (m.id.clone(), format!("{} — {}", jw::time::local(m.time), if m.message.is_empty() { "(no message)" } else { &m.message })))
+            .snapshots
+            .iter()
+            .map(|m| {
+                let line = if m.line == current { String::new() } else { format!(" [{}]", m.line) };
+                (m.id.clone(), format!("{} — {}{line}", jw::time::local(m.time), if m.message.is_empty() { "(no message)" } else { &m.message }))
+            })
             .collect();
         let mut snapshots = snapshots;
         snapshots.reverse();
+        // The list can change while the dialog is open: keep the snapshot chosen before, by id.
+        let snapshot = old
+            .and_then(|f| f.data.get(1 + f.choice("snapshot")))
+            .and_then(|id| snapshots.iter().position(|s| &s.0 == id))
+            .unwrap_or(snapshot);
         let mut fields = vec![
             Field::choice("preset", "Preset", presets.iter().map(|p| if p.builtin { p.name.clone() } else { format!("{} (mine)", p.name) }).collect(), preset_index),
             Field::choice("format", "Format", Format::ALL.iter().map(|f| f.name().to_owned()).collect(), position(&Format::ALL, preset.format)),
@@ -1021,7 +1159,7 @@ impl App {
             .submit("Export…")
             .button("Preview", "preview")
             .width(700.);
-        form.data = vec![preset.id.clone()];
+        form.data = std::iter::once(preset.id.clone()).chain(snapshots.into_iter().map(|s| s.0)).collect();
         if let Some(old) = old {
             form.scroll = 0;
             form.note = old.note.clone();
@@ -1032,19 +1170,21 @@ impl App {
     fn export_request(&mut self) -> Result<ExportRequest, String> {
         self.flush_tabs();
         let form = self.form.as_ref().ok_or("No export dialog")?;
+        if let Some(message) = form.invalid_number() {
+            return Err(message);
+        }
         let state = self.project.as_ref().ok_or("Open a project first")?;
         let presets = state.presets.all();
         let base = presets.get(form.choice("preset")).cloned().unwrap_or_default();
         let preset = read_preset(form, &base);
         let now = self.now();
+        // The chapters of the snapshot exported from: a chapter chosen now may not be in it.
+        let mut in_snapshot: Option<Vec<String>> = None;
         let source = if form.choice("source") == 1 {
-            let snapshots: Vec<String> = {
-                let mut ids: Vec<String> = state.history.on_line(state.history.current_line()).map(|m| m.id.clone()).collect();
-                ids.reverse();
-                ids
-            };
-            let id = snapshots.get(form.choice("snapshot")).ok_or("There are no snapshots to export from")?;
+            // The ids listed when the dialog was built: automatic snapshots taken since do not shift the choice.
+            let id = form.data.get(1 + form.choice("snapshot")).ok_or("There are no snapshots to export from")?;
             let snap = state.history.state(&state.core.work, id).map_err(|e| e.to_string())?;
+            in_snapshot = Some(snap.tree.leaves(Section::Manuscript).into_iter().map(|(n, _)| n.id().to_owned()).collect());
             Source::from_state(&state.core, &snap, now).map_err(|e| e.to_string())?
         } else {
             Source::from_project(&state.core, now).map_err(|e| e.to_string())?
@@ -1070,6 +1210,9 @@ impl App {
                     .collect();
                 if chosen.is_empty() {
                     return Err("Choose at least one chapter".into());
+                }
+                if in_snapshot.as_ref().is_some_and(|ids| !chosen.iter().any(|c| ids.contains(c))) {
+                    return Err("None of the chosen chapters is in that snapshot".into());
                 }
                 Scope::Chapters(chosen)
             }
@@ -1115,16 +1258,26 @@ impl App {
         let key = &platform::caret_key(key.clone(), self.modifiers).0;
         let primary = platform::primary(self.modifiers);
         let Some(form) = &mut self.form else { return false };
-        if let Some((field, _)) = form.dropdown {
-            match key {
-                Key::Named(NamedKey::Escape) => form.dropdown = None,
-                Key::Named(NamedKey::ArrowDown) => form.cycle(field, 1),
-                Key::Named(NamedKey::ArrowUp) => form.cycle(field, -1),
-                Key::Named(NamedKey::Enter) => form.dropdown = None,
-                _ => {}
+        if let Some(open) = form.dropdown {
+            let field = open.0;
+            let step = match key {
+                Key::Named(NamedKey::Escape | NamedKey::Enter) => {
+                    form.dropdown = None;
+                    0
+                }
+                Key::Named(NamedKey::ArrowDown) => 1,
+                Key::Named(NamedKey::ArrowUp) => -1,
+                _ => 0,
+            };
+            if step != 0 {
+                form.cycle(field, step);
+                let key = form.fields.get(field).map(|f| f.key.clone()).unwrap_or_default();
+                self.form_changed(&key);
+                // A preset rebuilds the form; the list stays open for the next step.
+                if let Some(form) = &mut self.form {
+                    form.dropdown = Some(open);
+                }
             }
-            let key = form.fields.get(field).map(|f| f.key.clone()).unwrap_or_default();
-            self.form_changed(&key);
             self.redraw();
             return true;
         }
@@ -1158,7 +1311,10 @@ impl App {
                     form.dropdown = Some((form.focus, 0));
                 }
             }
-            Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp) if !area => {
+            Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp) if area => {
+                form.caret_line(matches!(key, Key::Named(NamedKey::ArrowDown)), self.modifiers.shift_key());
+            }
+            Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp) => {
                 form.keyboard = true;
                 form.move_focus(matches!(key, Key::Named(NamedKey::ArrowDown)));
             }
@@ -1172,10 +1328,10 @@ impl App {
                 form.backspace(true);
                 changed = true;
             }
-            Key::Named(NamedKey::ArrowLeft) if typed => form.caret_move(-1, None),
-            Key::Named(NamedKey::ArrowRight) if typed => form.caret_move(1, None),
-            Key::Named(NamedKey::Home) if typed => form.caret_move(0, Some(true)),
-            Key::Named(NamedKey::End) if typed => form.caret_move(0, Some(false)),
+            Key::Named(NamedKey::ArrowLeft) if typed => form.caret_move(-1, None, self.modifiers.shift_key()),
+            Key::Named(NamedKey::ArrowRight) if typed => form.caret_move(1, None, self.modifiers.shift_key()),
+            Key::Named(NamedKey::Home) if typed => form.caret_move(0, Some(true), self.modifiers.shift_key()),
+            Key::Named(NamedKey::End) if typed => form.caret_move(0, Some(false), self.modifiers.shift_key()),
             Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
                 let direction = if matches!(key, Key::Named(NamedKey::ArrowLeft)) { -1 } else { 1 };
                 let at = form.focus;
@@ -1205,6 +1361,22 @@ impl App {
                         return true;
                     }
                     _ => {}
+                }
+            }
+            Key::Character(c) if primary && typed && c.eq_ignore_ascii_case("a") => form.select_all(),
+            Key::Character(c) if primary && typed && (c.eq_ignore_ascii_case("c") || c.eq_ignore_ascii_case("x")) => {
+                let cut = c.eq_ignore_ascii_case("x");
+                if let Some(text) = form.selected_text() {
+                    match self.clipboard.write(text) {
+                        Ok(()) if cut => {
+                            if let Some(form) = &mut self.form {
+                                form.backspace(false);
+                            }
+                            changed = true;
+                        }
+                        Ok(()) => {}
+                        Err(error) => self.status = error,
+                    }
                 }
             }
             Key::Character(c) if primary && typed && c.eq_ignore_ascii_case("v") => {
@@ -1250,10 +1422,13 @@ impl App {
         let mut changed: Option<String> = None;
         match act {
             Act::FormFocus(i) => {
+                let len = form.fields.get(*i).map_or(0, |f| f.text.chars().count());
+                // Shift+click in the focused box selects from where the caret was.
+                let from = (self.modifiers.shift_key() && form.focus == *i).then(|| form.anchor.unwrap_or(form.caret.unwrap_or(len)));
                 form.set_focus(*i);
                 // A click in a text box puts the caret where it landed.
-                let len = form.fields.get(*i).map_or(0, |f| f.text.chars().count());
                 form.caret = at.filter(|at| *at < len);
+                form.anchor = from;
             }
             Act::FormToggle(i) => {
                 form.set_focus(*i);
@@ -1317,7 +1492,8 @@ impl App {
                     Some(Control::Choice(o)) => o.len(),
                     _ => 0,
                 };
-                form.dropdown = Some((field, (first as i32 + rows).clamp(0, n.saturating_sub(1) as i32) as usize));
+                // `paint_dropdown` shows 8 rows: the first can be at most 8 from the end.
+                form.dropdown = Some((field, (first as i32 + rows).clamp(0, n.saturating_sub(8) as i32) as usize));
             } else {
                 form.scroll_by(rows);
             }
@@ -1403,11 +1579,15 @@ impl App {
         }
         let Some(state) = &mut self.project else { return };
         let presets = state.presets.all();
+        if presets.iter().any(|p| p.builtin && p.name.to_lowercase() == name.to_lowercase()) {
+            self.form_note("That name belongs to a built-in preset. Choose another name.");
+            return;
+        }
         let base = presets.get(form.choice("preset")).cloned().unwrap_or_default();
         let mut preset = read_preset(form, &base);
         preset.name = name.clone();
         // Reusing the name of one of my presets replaces it.
-        preset.id = state.presets.custom.iter().find(|p| p.name == name).map(|p| p.id.clone()).unwrap_or_default();
+        preset.id = state.presets.custom.iter().find(|p| p.name.to_lowercase() == name.to_lowercase()).map(|p| p.id.clone()).unwrap_or_default();
         let id = state.presets.save(preset);
         self.save_presets();
         let Some(state) = &self.project else { return };
@@ -1443,6 +1623,11 @@ impl App {
     // ---- submitting --------------------------------------------------------------------------
 
     pub(super) fn submit_form(&mut self) {
+        let Some(form) = self.form.as_ref() else { return };
+        if let Some(message) = form.invalid_number() {
+            self.form_note(&message);
+            return;
+        }
         let Some(form) = self.form.as_ref() else { return };
         let kind = form.kind.clone();
         match kind {
@@ -1591,10 +1776,13 @@ impl App {
                     s.onedrive_client_id = form.text("onedrive_client_id");
                 } else {
                     s.google_client_id = form.text("google_client_id");
-                    s.google_client_secret = form.text("google_client_secret");
                 }
+                let secret = (service != 1).then(|| form.text("google_client_secret")).filter(|t| !t.is_empty());
                 self.adopt(s);
                 self.save_settings();
+                if let Some(secret) = secret {
+                    self.store_google_secret(&secret);
+                }
                 if self.cloud_registered(service) {
                     self.close_form();
                     self.cloud_connect(service, String::new());
@@ -1766,10 +1954,19 @@ impl App {
         self.status = format!("Exporting to {}…", path.display());
         std::thread::spawn(move || {
             let result = crate::export::export(&request.source, &request.scope, &request.preset).and_then(|(_, output)| {
-                let path = if path.extension().is_none() { path.with_extension(output.extension) } else { path };
+                // "Draft v1.2" has no real extension: add one unless the name already ends in it.
+                let has = path.extension().is_some_and(|e| e.eq_ignore_ascii_case(output.extension));
+                let path = if has { path } else {
+                    let mut name = path.into_os_string();
+                    name.push(format!(".{}", output.extension));
+                    PathBuf::from(name)
+                };
                 let tmp = path.with_extension("tmp-export");
                 std::fs::write(&tmp, &output.bytes).map_err(|e| e.to_string())?;
-                std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+                std::fs::rename(&tmp, &path).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    e.to_string()
+                })?;
                 Ok(path)
             });
             let _ = proxy.send_event(UserEvent::Exported(result));
@@ -1900,9 +2097,11 @@ impl App {
                         Control::Text => {
                             let caret = if focused { form.caret } else { None };
                             self.field(control, &field.text, &field.hint, caret, focused, false, Act::FormFocus(i), p);
+                            self.shade_selection(focused.then(|| form.selection()).flatten(), control, p);
                         }
                         Control::Area(_) => {
                             self.paint_area(control, &field, focused.then_some(form.caret), Act::FormFocus(i), p);
+                            self.shade_selection(focused.then(|| form.selection()).flatten(), control, p);
                         }
                         Control::Number { unit, .. } => {
                             let box_width = self.su(86.);
@@ -1912,6 +2111,7 @@ impl App {
                             let middle = Rect { x: minus.x + minus.width as i32, width: stepper.width - minus.width * 2, ..stepper };
                             let caret = if focused { form.caret } else { None };
                             self.field(middle, &field.text, "", caret, focused, false, Act::FormFocus(i), p);
+                            self.shade_selection(focused.then(|| form.selection()).flatten(), middle, p);
                             self.button("−", minus, Hit::Do(Act::FormStep(i, -1)), Look::Outline, p);
                             self.button("+", plus, Hit::Do(Act::FormStep(i, 1)), Look::Outline, p);
                             if !unit.is_empty() {
@@ -1999,6 +2199,21 @@ impl App {
         let knob = track.height - self.su(6.);
         let travel = (track.width - knob) as i32 - self.s(3.);
         self.renderer.fill_round(Rect { x: track.x + if on { travel } else { self.s(3.) }, y: track.y + self.s(3.), width: knob, height: knob }, knob / 2, 0xffffff);
+    }
+    /// Tints the selected text of the box painted last, whose layout its probe keeps.
+    fn shade_selection(&mut self, range: Option<Range<usize>>, clip: Rect, p: Palette) {
+        let (Some(range), Some(probe)) = (range, self.probes.last()) else { return };
+        let (start, end) = (super::gui::area_cursor(&probe.text, range.start), super::gui::area_cursor(&probe.text, range.end));
+        let mut spans = Vec::new();
+        for run in probe.buffer.layout_runs() {
+            for (x, width) in run.highlight(start, end) {
+                let y = probe.origin.1 + run.line_top;
+                spans.push(Rect { x: (probe.origin.0 + x) as i32, y: y as i32, width: width.ceil().max(1.) as u32, height: run.line_height.ceil() as u32 }.intersect(clip));
+            }
+        }
+        for span in spans {
+            self.renderer.shade(span, p.selection, 120);
+        }
     }
     fn paint_area(&mut self, rect: Rect, field: &Field, caret: Option<Option<usize>>, hit: Act, p: Palette) {
         let focused = caret.is_some();
@@ -2099,7 +2314,7 @@ mod tests {
         form.set_focus(1);
         form.type_text("héllo");
         assert_eq!(form.text("only_b"), "héllo");
-        form.caret_move(-2, None);
+        form.caret_move(-2, None, false);
         form.type_text("X");
         assert_eq!(form.raw("only_b"), "hélXlo");
         form.backspace(false);
@@ -2111,6 +2326,30 @@ mod tests {
         assert_eq!(form.number("n"), 10., "values are clamped when read");
         form.cycle(0, 1);
         assert_eq!(form.choice("mode"), 0);
+    }
+
+    #[test]
+    fn areas_move_by_line_and_select() {
+        let mut form = Form::new(FormKind::Snapshot, "T", vec![Field::area("a", "A", "one\ntwo three\nx", 3), Field::number("n", "N", 1., 0., 100000., 1., 0, "")]);
+        form.set_focus(0);
+        form.caret = Some(6); // "tw|o"
+        form.caret_line(false, false);
+        assert_eq!(form.caret, Some(2), "up keeps the column");
+        form.caret_line(true, false);
+        form.caret_line(true, false);
+        assert_eq!(form.caret, None, "down from a short last line ends at its end");
+        form.caret_move(0, Some(true), true);
+        assert_eq!(form.selected_text().as_deref(), Some("x"), "shift+Home selects to the line start");
+        form.type_text("y");
+        assert_eq!(form.raw("a"), "one\ntwo three\ny");
+        form.set_text("a", "e\u{301}!");
+        form.caret = Some(2);
+        form.backspace(false);
+        assert_eq!(form.raw("a"), "!", "an accent goes with its letter");
+        form.set_text("n", "80,000");
+        assert_eq!(form.number("n"), 80000.);
+        form.set_text("n", "abc");
+        assert!(form.invalid_number().is_some());
     }
 
     #[test]

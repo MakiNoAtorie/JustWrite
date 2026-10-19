@@ -53,11 +53,15 @@ pub fn read_manifest(jw: &Path) -> Result<Manifest, String> {
     Manifest::parse(&bytes)
 }
 
+/// More than any book; a `.jw` that unpacks to more is refused rather than filling the disk.
+const UNPACKED_LIMIT: u64 = 4 << 30;
+
 /// Extracts `jw` into `dest`, which must not exist yet or be empty.
 pub fn unpack(jw: &Path, dest: &Path) -> io::Result<PackState> {
     let mut archive = ZipArchive::new(File::open(jw)?).map_err(|e| invalid(e.to_string()))?;
     fs::create_dir_all(dest)?;
     let mut files = BTreeMap::new();
+    let mut total = 0;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| invalid(e.to_string()))?;
         // `enclosed_name` rejects absolute paths and `..` (zip slip).
@@ -73,22 +77,27 @@ pub fn unpack(jw: &Path, dest: &Path) -> io::Result<PackState> {
             fs::create_dir_all(parent)?;
         }
         let mut out = File::create(&target)?;
-        io::copy(&mut entry, &mut out)?;
+        total += io::copy(&mut (&mut entry).take(UNPACKED_LIMIT - total + 1), &mut out)?;
+        if total > UNPACKED_LIMIT {
+            return Err(invalid("The archive is too large to unpack"));
+        }
         out.flush()?;
         drop(out);
-        files.insert(entry.name().to_owned(), stamp(&target)?);
+        // Keyed like `project_files` names, so `./x` and `x` are the same file to the next pack.
+        let name = relative.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+        files.insert(name, stamp(&target)?);
     }
     Ok(PackState { jw: stamp(jw)?, files })
 }
 
-/// Every project file under `work`, as `/`-separated names. Hidden files (the journal and other
-/// bookkeeping) and temporary files are not part of the project.
+/// Every project file under `work`, as `/`-separated names. Hidden files (the journal, other
+/// bookkeeping and temporary files) are not part of the project.
 pub fn project_files(work: &Path) -> io::Result<Vec<String>> {
     fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> io::Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || name.ends_with(".tmp") {
+            if name.starts_with('.') {
                 continue;
             }
             let path = format!("{prefix}{name}");
@@ -110,7 +119,8 @@ pub fn project_files(work: &Path) -> io::Result<Vec<String>> {
 fn zip_time(mtime_ms: i64) -> zip::DateTime {
     jiff::Timestamp::from_millisecond(mtime_ms)
         .ok()
-        .map(|t| t.to_zoned(jiff::tz::TimeZone::UTC).datetime())
+        // DOS times are local times.
+        .map(|t| t.to_zoned(jiff::tz::TimeZone::system()).datetime())
         .and_then(|d| {
             zip::DateTime::from_date_and_time(
                 d.year().max(1980) as u16,
@@ -139,6 +149,9 @@ pub struct Previous<'a> {
 
 /// Writes `work` as a `.jw` at `target`, atomically.
 pub fn pack(work: &Path, target: &Path, previous: Option<Previous>) -> io::Result<PackState> {
+    // A symlinked `.jw` stays a link: the file it points to is the one replaced.
+    let resolved = fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()).then(|| fs::canonicalize(target).ok()).flatten();
+    let target = resolved.as_deref().unwrap_or(target);
     let directory = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let temporary = tempfile::Builder::new().prefix(".jw-").suffix(".tmp").tempfile_in(directory)?;
     let mut old = previous
@@ -192,9 +205,25 @@ pub fn pack(work: &Path, target: &Path, previous: Option<Previous>) -> io::Resul
     }
     // Windows will not replace a file this process still holds open.
     drop(old);
+    let before = stamp(target).ok();
     persist(temporary, target)?;
-    state.jw = stamp(target)?;
+    // The rename is durable only once the folder is on disk too.
+    #[cfg(unix)]
+    let _ = File::open(directory).and_then(|d| d.sync_all());
+    state.jw = changed_stamp(target, before)?;
     Ok(state)
+}
+
+/// The stamp of `target` after it was replaced. FAT, exFAT and SMB keep coarse times, so a file
+/// of the same length can get the stamp it had `before`; it is moved 2 s on to show the change.
+fn changed_stamp(target: &Path, before: Option<Stamp>) -> io::Result<Stamp> {
+    let now = stamp(target)?;
+    if before != Some(now) {
+        return Ok(now);
+    }
+    let later = std::time::UNIX_EPOCH + std::time::Duration::from_millis(now.mtime_ms.max(0) as u64 + 2000);
+    File::options().write(true).open(target)?.set_modified(later)?;
+    stamp(target)
 }
 
 /// Replaces `target` with the temporary file; a sync client or virus scanner holding the target
@@ -291,6 +320,17 @@ mod tests {
         fs::remove_file(work.path().join("chapters/b.txt")).unwrap();
         pack(work.path(), &jw, Some(Previous { jw: &jw.clone(), state: &second, dirty: &BTreeSet::new() })).unwrap();
         assert_eq!(entries(&jw).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_replaced_file_with_the_old_stamp_is_moved_on() {
+        let out = tempfile::tempdir().unwrap();
+        let jw = out.path().join("book.jw");
+        fs::write(&jw, "same length").unwrap();
+        let old = stamp(&jw).unwrap();
+        assert_eq!(changed_stamp(&jw, None).unwrap(), old);
+        let new = changed_stamp(&jw, Some(old)).unwrap();
+        assert_eq!(new.mtime_ms - old.mtime_ms, 2000);
     }
 
     #[test]

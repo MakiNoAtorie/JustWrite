@@ -9,5 +9,4 @@ char *jw_write(const char *id, const char *text);
 char *jw_add_chapter(const char *title);
 char *jw_rename(const char *id, const char *title);
 char *jw_sync(void);
-char *jw_close(void);
 void jw_free(char *reply);

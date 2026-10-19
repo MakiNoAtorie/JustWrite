@@ -60,8 +60,10 @@ use winit::{
 
 pub enum UserEvent {
     Chosen(Option<PathBuf>, Choose),
-    Read(u64, ReadEvent),
-    Saved(u64, u64, Rope, Result<(), String>),
+    /// Tab, its disk epoch when the read began, and a piece of the text.
+    Read(u64, u64, ReadEvent),
+    /// Tab, disk epoch, revision, the text written, and how it went.
+    Saved(u64, u64, u64, Rope, Result<(), String>),
     Indexed(u64, u64, u64, BlockIndex),
     Fonts(fontdb::Database),
     Rows(u64, Vec<Row>),
@@ -76,7 +78,7 @@ pub enum UserEvent {
     /// A project finished opening, or could not be opened (`Err(Err(conflict))` means it is in use).
     ProjectOpened(PathBuf, Result<Box<crate::jw::project::Opened>, Result<String, crate::jw::lock::Conflict>>),
     /// A chapter file was written, with its word count.
-    ChapterSaved(String, usize),
+    ChapterSaved(PathBuf, String, usize),
     /// The `.jw` was rewritten; `Err(None)` means it changed outside the program meanwhile.
     Packed(Result<(), Option<String>>),
     Exported(Result<PathBuf, String>),
@@ -195,6 +197,8 @@ fn default_window_size(screen_width: f64, screen_height: f64) -> (f64, f64) {
 
 /// How long a status message stays in the footer before it fades.
 const STATUS_LIFETIME: Duration = Duration::from_secs(10);
+/// How long the typing must stop before the preview beside the text is typeset again.
+const SIDE_PREVIEW_PAUSE: Duration = Duration::from_millis(400);
 const GLIDE_FRAME: Duration = Duration::from_millis(16);
 
 pub struct App {
@@ -247,7 +251,10 @@ pub struct App {
     config_storage: Arc<dyn Storage>,
     config_watcher: Option<notify::RecommendedWatcher>,
     session_closing: bool,
-    after_save: Option<Kind>,
+    /// The project a Quit closed but could not leave, so the session still reopens it.
+    quit_project: Option<PathBuf>,
+    /// What waits for the writes under way: closing tabs, quitting.
+    after_save: Vec<Kind>,
     scale: f32,
     started: Instant,
     first_frame: bool,
@@ -293,6 +300,16 @@ pub struct App {
     parked_form: Option<Form>,
     screen: Option<Screen>,
     preview_version: u64,
+    /// The paged preview beside the text, the chapter it shows, when it is due again, and where it is.
+    side_preview: Option<Box<screens::PreviewView>>,
+    side_item: Option<String>,
+    side_due: Option<Instant>,
+    side_rect: Option<Rect>,
+    side_caret: Option<(u64, usize)>,
+    /// What the preview beside the text was made from besides the typing (see `side_key`).
+    side_key: Option<String>,
+    /// A Restore clicked once, and when: a second click on the same one does it.
+    restore_armed: Option<(String, Instant)>,
     pending_export: Option<(ExportRequest, String)>,
     import_raw: Option<Arc<crate::import::Raw>>,
     import_into_new: bool,
@@ -421,7 +438,8 @@ impl App {
             config_storage,
             config_watcher: None,
             session_closing: false,
-            after_save: None,
+            quit_project: None,
+            after_save: Vec::new(),
             scale: 1.,
             started,
             first_frame: false,
@@ -441,7 +459,12 @@ impl App {
             wheel: 0.,
             session_due: None,
             system_light: false,
-            scale_override: std::env::var("JAME_SCALE").ok().and_then(|v| v.parse().ok()),
+            // JAME_SCALE is the name from the program this one came from.
+            scale_override: std::env::var("JUSTWRITE_SCALE")
+                .or_else(|_| std::env::var("JAME_SCALE"))
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|s| s.is_finite() && *s >= 0.25),
             hover_since: None,
             glide: None,
             recent: Vec::new(),
@@ -459,6 +482,13 @@ impl App {
             parked_form: None,
             screen: None,
             preview_version: 0,
+            side_preview: None,
+            side_item: None,
+            side_due: None,
+            side_rect: None,
+            side_caret: None,
+            side_key: None,
+            restore_armed: None,
             pending_export: None,
             import_raw: None,
             import_into_new: true,
@@ -546,6 +576,9 @@ impl App {
             tab.view.ensure_cursor(&tab.document);
         }
         self.scan(id, false);
+        if self.side_preview.is_some() {
+            self.side_due = Some(Instant::now() + SIDE_PREVIEW_PAUSE);
+        }
         if !self.failing() {
             self.status.clear();
         }
@@ -673,7 +706,7 @@ impl App {
         storage.read(
             &path,
             Arc::new(move |event| {
-                let _ = proxy.send_event(UserEvent::Read(id, event));
+                let _ = proxy.send_event(UserEvent::Read(id, 0, event));
             }),
         );
         self.title();
@@ -716,6 +749,11 @@ impl App {
         if tab.saving {
             return;
         }
+        if !tab.document.dirty() {
+            // Written already, by a flush since the autosave list was made.
+            tab.edited = None;
+            return;
+        }
         if tab.loading || tab.failed {
             self.status = "Saving is disabled until the whole chapter has loaded.".into();
             return;
@@ -727,13 +765,13 @@ impl App {
         let storage = storage.clone();
         let path = path.clone();
         let snapshot = tab.document.text.clone();
-        let revision = tab.document.revision;
+        let (revision, epoch) = (tab.document.revision, tab.disk_epoch);
         let proxy = self.proxy.clone();
         tab.saving = true;
         tab.edited = None;
         std::thread::spawn(move || {
             let result = storage.write(&path, &snapshot).map_err(|e| e.to_string());
-            let _ = proxy.send_event(UserEvent::Saved(id, revision, snapshot, result));
+            let _ = proxy.send_event(UserEvent::Saved(id, epoch, revision, snapshot, result));
         });
     }
     fn close_tab(&mut self, id: u64, discard: bool) {
@@ -877,6 +915,10 @@ impl App {
         self.title();
         self.redraw();
     }
+    /// Whether typed text, and so an input method's composition, goes to the editor.
+    fn editor_ime(&self) -> bool {
+        self.form.is_none() && self.screen.is_none() && !self.overlay.as_ref().is_some_and(|o| o.focused)
+    }
     /// A menu or dialog that blocks the rest of the window (the docked find bar does not).
     fn modal(&self) -> bool {
         self.popup.is_some() || self.form.is_some() || self.overlay.as_ref().is_some_and(|o| !o.docked())
@@ -907,6 +949,8 @@ impl App {
         self.redraw();
     }
     fn refresh_overlay(&mut self) {
+        // The palette lists only what can run now.
+        let usable: Vec<bool> = COMMANDS.iter().map(|c| self.enabled(c.id)).collect();
         let Some(overlay) = &mut self.overlay else {
             return;
         };
@@ -920,6 +964,9 @@ impl App {
             Kind::Palette | Kind::Keymap => {
                 let mut rows: Vec<_> = COMMANDS
                     .iter()
+                    .zip(&usable)
+                    .filter(|(_, usable)| kind == Kind::Keymap || **usable)
+                    .map(|(command, _)| command)
                     .filter_map(|command| {
                         let score = workspace::fuzzy(&query, command.name)?;
                         let shortcut = self
@@ -1145,7 +1192,16 @@ impl App {
         let storage = self.config_storage.clone();
         let text = Rope::from_str(&self.settings.serialize());
         let proxy = self.proxy.clone();
+        // Each keystroke saves from its own thread; a write older than one already done is skipped.
+        static ASKED: AtomicU64 = AtomicU64::new(0);
+        static WRITTEN: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+        let order = ASKED.fetch_add(1, Ordering::Relaxed) + 1;
         std::thread::spawn(move || {
+            let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+            if *written > order {
+                return;
+            }
+            *written = order;
             if let Err(error) = storage.write(Path::new("settings.toml"), &text) {
                 let _ =
                     proxy.send_event(UserEvent::Error(format!("Cannot save settings: {error}")));
@@ -1240,8 +1296,10 @@ impl App {
         }
     }
     fn close_overlay(&mut self) {
-        self.overlay = None;
-        self.after_save = None;
+        // Escape on the unsaved-changes dialog cancels what it was waiting to do; the find bar does not.
+        if self.overlay.take().is_some_and(|o| matches!(o.kind, Kind::Close(_) | Kind::Quit | Kind::ChangeWorkspace(_))) {
+            self.after_save.clear();
+        }
         self.status.clear();
         self.redraw();
     }
@@ -1277,7 +1335,8 @@ impl App {
     fn change(&mut self, edit: impl FnOnce(&mut Settings)) {
         let mut settings = self.settings.clone();
         edit(&mut settings);
-        match Settings::parse(&settings.serialize()) {
+        // A value the parser had to replace with its default counts as refused here.
+        match Settings::parse(&settings.serialize()).and_then(|s| s.warnings.first().cloned().map_or(Ok(s), Err)) {
             Ok(settings) => {
                 self.adopt(settings);
                 self.save_settings();
@@ -1379,7 +1438,7 @@ impl App {
                 _ => {}
             }
         } else {
-            self.after_save = Some(kind.clone());
+            self.after_save.push(kind.clone());
             let ids: Vec<_> = match kind {
                 Kind::Close(id) => vec![id],
                 _ => self
@@ -1472,7 +1531,7 @@ impl App {
         let current = (found.end <= tab.document.text.len_chars() && found.start <= found.end)
             .then(|| tab.document.text.slice(found.start..found.end).to_string());
         let same = current.is_some_and(|text| {
-            if case { text == query } else { text.eq_ignore_ascii_case(&query) }
+            workspace::fold(&text, case) == workspace::fold(&query, case)
         });
         if same {
             tab.document.replace(found.start..found.end, &replacement);
@@ -1594,6 +1653,10 @@ impl App {
             return false;
         };
         let kind = overlay.kind.clone();
+        // The find bar is not painted over a full-window screen or without a project.
+        if overlay.docked() && (self.screen.is_some() || self.project.is_none()) {
+            return false;
+        }
         if overlay.docked() && !overlay.focused {
             if matches!(key, Key::Named(NamedKey::Escape)) {
                 self.close_overlay();
@@ -1714,7 +1777,7 @@ impl App {
                 }
                 self.preview_match();
             }
-            Key::Named(NamedKey::Tab) if kind == Kind::Replace => {
+            Key::Named(NamedKey::Tab) if kind == Kind::Replace && !self.modifiers.control_key() => {
                 if let Some(o) = &mut self.overlay {
                     o.secondary = !o.secondary;
                     o.caret = None;
@@ -1755,6 +1818,14 @@ impl App {
                     }
                     refresh = true;
                 }
+            }
+            // The docked find bar lets shortcuts it does not use reach the window.
+            Key::Character(_) | Key::Named(_)
+                if matches!(kind, Kind::Find | Kind::Replace)
+                    && (platform::chord(self.modifiers) || self.modifiers.control_key() || matches!(key, Key::Named(_)))
+                    && !matches!(key, Key::Named(NamedKey::Space | NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super)) =>
+            {
+                return false
             }
             _ => {}
         }
@@ -1830,7 +1901,12 @@ impl App {
                 }
             }
             Command::Reopen => {
-                if let Some(saved) = self.closed.pop() {
+                // A closed tab whose chapter has gone since would come back as an empty tab.
+                while let Some(saved) = self.closed.pop() {
+                    let path = saved.path.to_string_lossy().replace('\\', "/");
+                    if !self.project.as_ref().is_some_and(|p| p.core.id_of_file(&path).is_some()) {
+                        continue;
+                    }
                     if let Split::Pane(restored) = self.restore_split(SessionSplit::Pane {
                         tabs: vec![saved],
                         active: 0,
@@ -1840,6 +1916,7 @@ impl App {
                             pane.active = pane.tabs.len() - 1;
                         }
                     }
+                    break;
                 }
             }
             Command::NextChapter | Command::PreviousChapter => {
@@ -2012,7 +2089,7 @@ impl App {
             Command::Snapshot => self.snapshot_form(),
             Command::Export => self.export_form(""),
             Command::Preview => self.open_preview(),
-            Command::PreviewChapter => self.preview_chapter(),
+            Command::PreviewChapter => self.toggle_side_preview(),
             Command::BookDetails => self.book_form(),
             Command::ProjectSettings => self.project_form(),
             Command::ToggleTree => self.show_tree = !self.show_tree,
@@ -2063,6 +2140,8 @@ impl App {
                     // Saving is automatic, so there is nothing to ask: save, then leave.
                     self.unsaved(Kind::Quit, false);
                 } else {
+                    // The dialog must not sit behind a form's scrim, with the keys going to the form.
+                    (self.form, self.popup) = (None, None);
                     self.show(Kind::Quit);
                 }
             }
@@ -2147,7 +2226,13 @@ impl App {
         }
         self.shortcut_key = shortcut_key.clone();
         if self.form.is_some() {
-            self.form_key(&key, text);
+            // Quit still works from a dialog.
+            let quit = commands::resolve(&shortcut_key, platform::primary(self.modifiers), self.modifiers.shift_key(), self.modifiers.alt_key(), &self.settings.keymap);
+            if quit == Some(Command::Quit) {
+                self.command(Command::Quit);
+            } else {
+                self.form_key(&key, text);
+            }
             return;
         }
         if self.overlay_key(&key, text) {
@@ -2354,26 +2439,28 @@ impl App {
             },
         }
     }
-    fn window_state(&self) -> Option<WindowState> {
+    /// The window's place to save; full screen or minimised keeps the last normal one.
+    fn window_state(&mut self) -> Option<WindowState> {
         let window = self.window.as_ref()?;
         if window.fullscreen().is_some() || window.is_minimized().unwrap_or(false) {
             return self.saved_window;
         }
         let (position, size) = (window.outer_position().ok()?, window.inner_size());
-        Some(WindowState {
+        self.saved_window = Some(WindowState {
             x: position.x,
             y: position.y,
             width: size.width,
             height: size.height,
             maximized: window.is_maximized(),
-        })
+        });
+        self.saved_window
     }
     fn persist_session(&mut self, close: bool) {
         if self.session_closing {
             return;
         }
         let session = Session {
-            project: self.project.as_ref().map(|p| p.core.path.clone()),
+            project: self.project.as_ref().map(|p| p.core.path.clone()).or_else(|| self.quit_project.clone()),
             split: Some(self.session_split(&self.split)),
             tree_width: self.tree_width,
             outline_width: self.outline_width,
@@ -2390,13 +2477,22 @@ impl App {
                 return;
             }
         };
+        let mut leave = close;
         if close {
             self.flush_tabs();
+            self.quit_project = session.project.clone();
+            self.status_error.clear();
             self.shutdown_project();
+            self.clear_tabs();
+            // A final pack that failed must be seen, not hidden by leaving.
+            if !self.status_error.is_empty() {
+                leave = false;
+                self.fail(format!("{} Quit again to leave; the working copy keeps the text.", self.status_error));
+            }
         }
         let storage = self.config_storage.clone();
         let proxy = self.proxy.clone();
-        self.session_closing = close;
+        self.session_closing = leave;
         std::thread::spawn(move || {
             let result = storage
                 .write(Path::new("session.toml"), &Rope::from_str(&text))
@@ -2430,7 +2526,7 @@ impl App {
                         storage.read(
                             &saved.path,
                             Arc::new(move |event| {
-                                let _ = proxy.send_event(UserEvent::Read(id, event));
+                                let _ = proxy.send_event(UserEvent::Read(id, 0, event));
                             }),
                         );
                     }
@@ -2531,6 +2627,13 @@ impl App {
                 next = Some(next.map_or(due, |other: Instant| other.min(due)));
             }
         }
+        if let Some(due) = self.side_due {
+            if due <= now {
+                self.refresh_side();
+            } else {
+                next = Some(next.map_or(due, |other: Instant| other.min(due)));
+            }
+        }
         if let Some(due) = self.project_tick(now) {
             next = Some(next.map_or(due, |other: Instant| other.min(due)));
         }
@@ -2556,6 +2659,18 @@ impl App {
             // The find bar now sits over another chapter: search that one.
             self.refresh_overlay();
         }
+        if self.project.is_none() {
+            self.side_preview = None;
+        } else if self.side_preview.is_some() && (self.side_item != self.active_item() || self.side_key != self.side_key()) {
+            self.refresh_side();
+        }
+        // The pages go where the caret goes; the wheel moves them away until it moves again.
+        let caret = self.active_id().and_then(|id| Some((id, self.tabs.get(&id)?.document.cursor)));
+        if let (Some(view), true) = (&mut self.side_preview, caret != self.side_caret) {
+            self.side_caret = caret;
+            view.follow = caret.and_then(|(id, cursor)| Some(cursor as f32 / self.tabs.get(&id)?.document.text.len_chars().max(1) as f32));
+        }
+        self.side_rect = None;
         self.renderer.resize(size.width, size.height);
         self.hits.clear();
         self.probes.clear();
@@ -2618,6 +2733,20 @@ impl App {
             self.dividers.clear();
             self.paint_welcome(center, palette);
         } else {
+            if self.side_preview.is_some() && center.width <= self.su(600.) {
+                // Hidden but on, it would keep typesetting with the menu ticked; turn it off instead.
+                self.side_preview = None;
+                self.status = "The window is too narrow for the preview beside the text.".into();
+            }
+            let center = if self.side_preview.is_some() {
+                let width = center.width / 2;
+                let side = Rect { x: center.x + (center.width - width) as i32, width, ..center };
+                self.side_rect = Some(side);
+                self.paint_side(side, palette);
+                Rect { width: center.width - width, ..center }
+            } else {
+                center
+            };
             if focus {
                 self.pane_rects.push((self.active_pane, center));
                 self.dividers.clear();
@@ -2630,8 +2759,10 @@ impl App {
             }
         }
         if focus {
+            // Left of the preview beside the text, not over its pages.
+            let right = self.side_rect.map_or(size.width as i32, |r| r.x);
             let hint = Rect {
-                x: size.width as i32 - self.s(230.),
+                x: right - self.s(230.),
                 y: size.height as i32 - self.s(26.),
                 width: self.su(220.),
                 height: self.su(22.),
@@ -2645,7 +2776,7 @@ impl App {
                 palette,
             );
         }
-        if !self.preedit.is_empty() {
+        if !self.preedit.is_empty() && self.editor_ime() {
             let preedit = self.preedit.clone();
             let position = self
                 .active_id()
@@ -2659,7 +2790,8 @@ impl App {
                     Rect {
                         x: rect.x + x as i32,
                         y: rect.y + y as i32,
-                        width: self.su(600.),
+                        // Inside the text's own area, not over the preview beside it.
+                        width: self.su(600.).min((rect.width as i32 - x as i32).max(1) as u32),
                         height: (self.settings.font_size * self.scale * 1.6) as u32,
                     },
                     self.settings.font_size * self.scale,
@@ -2721,7 +2853,7 @@ impl App {
                 self.status = format!("Render failed: {error}");
             }
         }
-        if let Some(id) = self.active_id() {
+        if let Some(id) = self.active_id().filter(|_| self.editor_ime()) {
             let tab = &self.tabs[&id];
             if let Some((x, y)) = tab.view.caret_at(tab.document.cursor) {
                 if let Some(rect) = tab.view.rect {
@@ -2983,7 +3115,10 @@ impl App {
                     }
                     _ => {}
                 }
-                self.popup_for(hit.as_ref());
+                // The preview beside the text has no menu; the editor's Cut/Copy/Paste is not for it.
+                if hit.is_some() || !self.side_rect.is_some_and(|r| contains(r, x, y)) {
+                    self.popup_for(hit.as_ref());
+                }
             }
             self.title();
             self.redraw();
@@ -3296,12 +3431,12 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Chosen(Some(path), choice) => self.chosen(path, choice),
             UserEvent::Chosen(None, _) => {
                 self.cloud_picked = None;
-                self.after_save = None;
                 self.pending_import = None;
                 self.pending_export = None;
             }
-            UserEvent::Read(id, event) => {
-                if let Some(tab) = self.tabs.get_mut(&id) {
+            UserEvent::Read(id, epoch, event) => {
+                // A read the tab has since started again (a restore, a reload) is not appended.
+                if let Some(tab) = self.tabs.get_mut(&id).filter(|t| t.disk_epoch == epoch) {
                     match event {
                         ReadEvent::Chunk(chunk) => {
                             if tab.document.text.len_chars() == 0 {
@@ -3341,10 +3476,12 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
-            UserEvent::Saved(id, revision, snapshot, result) => {
+            UserEvent::Saved(id, epoch, revision, snapshot, result) => {
                 if let Some(tab) = self.tabs.get_mut(&id) {
                     tab.saving = false;
                     match result {
+                        // The tab was read again meanwhile (a restore): that text is not this one.
+                        Ok(()) if tab.disk_epoch != epoch => {}
                         Ok(()) => {
                             tab.document.mark_saved(revision, snapshot);
                             if tab.document.dirty() {
@@ -3357,20 +3494,21 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         Err(error) => {
                             tab.edited = None;
-                            self.after_save = None;
+                            self.after_save.clear();
                             self.fail(format!("Save failed: {error}"));
                         }
                     }
                     self.scan(id, false);
-                    if let Some(after) = self.after_save.clone() {
+                    for after in std::mem::take(&mut self.after_save) {
                         let done = match after {
                             Kind::Close(id) => {
                                 self.tabs.get(&id).is_none_or(|t| !t.document.dirty())
                             }
                             _ => self.tabs.values().all(|t| !t.document.dirty()),
                         };
-                        if done {
-                            self.after_save = None;
+                        if !done {
+                            self.after_save.push(after);
+                        } else {
                             self.overlay = None;
                             match after {
                                 Kind::Close(id) => self.close_tab(id, true),
@@ -3433,6 +3571,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Config(result) => match result {
                 Ok((settings, session)) => {
+                    if let Some(warning) = settings.warnings.first() {
+                        self.note(&format!("settings.toml: {warning}"));
+                    }
                     self.adopt(settings);
                     self.labels.clear();
                     self.apply_window_theme();
@@ -3447,9 +3588,8 @@ impl ApplicationHandler<UserEvent> for App {
                         self.show_tree = session.show_tree;
                         self.show_outline = session.show_outline;
                     }
-                    if cfg!(windows) && !self.file_type_registered {
-                        // Once per user: associate .jw files with this program.
-                        self.file_type_registered = true;
+                    if cfg!(windows) {
+                        // Associate .jw files with this program; it does nothing when that is already so.
                         std::thread::spawn(|| {
                             let _ = platform::register_file_type();
                         });
@@ -3475,9 +3615,19 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 Err(error) => self.status = format!("Settings error: {error}"),
             },
-            UserEvent::ProjectOpened(path, result) => self.project_opened(path, result),
-            UserEvent::ChapterSaved(rel, words) => self.chapter_saved(&rel, words),
-            UserEvent::Packed(result) => self.packed(result),
+            UserEvent::ProjectOpened(path, result) => {
+                if result.is_ok() {
+                    self.quit_project = None;
+                }
+                self.project_opened(path, result)
+            }
+            UserEvent::ChapterSaved(project, rel, words) => self.chapter_saved(&project, &rel, words),
+            // A pack of the project before a switch: this one has none under way.
+            UserEvent::Packed(result) => {
+                if self.project.as_ref().is_some_and(|p| p.packing) {
+                    self.packed(result)
+                }
+            }
             UserEvent::Exported(result) => self.exported(result),
             UserEvent::Preview(version, result) => self.preview_ready(version, result),
             UserEvent::Imported(result) => self.imported(result),
@@ -3530,6 +3680,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::SettingsUpdated(result) => match result {
                 Ok(settings) => {
+                    if let Some(warning) = settings.warnings.first() {
+                        self.note(&format!("settings.toml: {warning}"));
+                    }
                     self.adopt(settings);
                     self.labels.clear();
                     for tab in self.tabs.values_mut() {
@@ -3662,6 +3815,12 @@ impl ApplicationHandler<UserEvent> for App {
                 } else if let Some(pane) = tab_strip {
                     self.active_pane = pane;
                     self.command(if rows > 0 { Command::NextTab } else { Command::PreviousTab });
+                } else if self.side_rect.is_some_and(|r| contains(r, x, y)) {
+                    // As in the full preview.
+                    let zoom = self.modifiers.control_key() || self.modifiers.super_key();
+                    if let Some(view) = &mut self.side_preview {
+                        view.wheel(rows, zoom);
+                    }
                 } else if self.tree_rect.is_some_and(|r| contains(r, x, y)) {
                     self.tree_top = (self.tree_top as i32 + rows).max(0) as usize;
                 } else if self.outline_rect.is_some_and(|r| contains(r, x, y)) {

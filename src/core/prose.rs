@@ -78,6 +78,14 @@ pub fn opens_quote(line: &str) -> bool {
 pub fn closes_quote(line: &str) -> bool {
     line.trim_end().ends_with('<')
 }
+/// Whether a line opens (`>` first) and closes (`<` last) a set-off block. `prose` is the line
+/// with its notes left out ([`super::notes::line_prose`] for display text, the prose of
+/// [`super::notes::strip`] for neutral text); it is judged trimmed. The editor, the word count and
+/// the export all decide with this.
+pub fn set_off_marks(prose: &str) -> (bool, bool) {
+    let t = prose.trim();
+    (opens_quote(t), closes_quote(t))
+}
 /// The text of a line of a set-off block. `first` and `last` say which marks the line holds.
 pub fn quote_text(line: &str, first: bool, last: bool) -> &str {
     let mut text = line.trim();
@@ -123,12 +131,13 @@ pub fn quote_lines<S: AsRef<str>>(lines: &[S]) -> Vec<Option<QuoteLine>> {
             (open, head) = (None, scene_name(t).is_some());
             continue;
         }
-        if opens_quote(t) {
+        let (opens, closes) = set_off_marks(t);
+        if opens {
             // An earlier block that was never closed is prose.
             head &= open.is_none();
             (open, open_head) = (Some(i), head);
         }
-        let Some(start) = open.filter(|_| closes_quote(t)) else {
+        let Some(start) = open.filter(|_| closes) else {
             head &= open.is_some() || t.is_empty();
             continue;
         };
@@ -554,10 +563,11 @@ pub fn present(source: &str, start: usize, cursor_line: Option<usize>, initial: 
         let mut prose_index = 0usize; // byte index into `prose`
         // The marks of a set-off block, with the space that parts each from the text.
         let body = &line[..body_end];
-        let open_mark = if options.quote.is_some() && options.quote_open && opens_quote(body) { 1 + usize::from(body[1..].starts_with(' ')) } else { 0 };
+        let lead = body.len() - body.trim_start().len();
+        let open_mark = if options.quote.is_some() && options.quote_open && opens_quote(&body[lead..]) { lead..lead + 1 + usize::from(body[lead + 1..].starts_with(' ')) } else { 0..0 };
         let close_mark = if options.quote.is_some() && options.quote_close && closes_quote(body) {
             let end = body.trim_end().len();
-            (end - 1 - usize::from(end - 1 > open_mark && body[..end - 1].ends_with(' ')))..end
+            (end - 1 - usize::from(end - 1 > open_mark.end && body[..end - 1].ends_with(' ')))..end
         } else {
             0..0
         };
@@ -577,7 +587,7 @@ pub fn present(source: &str, start: usize, cursor_line: Option<usize>, initial: 
                         visible = reveal[prose_index];
                         style.dim = true;
                     }
-                    if byte < open_mark || close_mark.contains(&byte) {
+                    if open_mark.contains(&byte) || close_mark.contains(&byte) {
                         visible = raw;
                         style = Style { dim: true, ..Default::default() };
                     }
@@ -738,12 +748,7 @@ impl BlockIndex {
                 state = !state;
             }
             let scene = !before && is_scene_break(&prefix);
-            let open = !before && opens_quote(&prefix);
-            let close = !before && {
-                let whole = rope.line(line);
-                let tail: String = whole.slice(whole.len_chars().saturating_sub(8)..).chars().collect();
-                closes_quote(&tail)
-            };
+            let (open, close) = if before { (false, false) } else { set_off_marks(&notes::line_prose(&rope.line(line).to_string(), marker, false)) };
             let name = !before && scene_name(&prefix).is_some();
             let entry = BlockLine { before, after: state, scene, open, close, name, hash: fnv(&prefix) };
             if !initial && line >= dirty.end && self.lines.get(line) == Some(&entry) {
@@ -1034,7 +1039,7 @@ mod tests {
     #[test]
     fn set_off_blocks_in_the_index_match_the_export_through_random_edits() {
         let marker = Marker::default();
-        let pieces = ["> a", "b", "c <", "> d <", "", "###newscene###", "## n ##", ">", "<", "$$ note"];
+        let pieces = ["> a", "b", "c <", "> d <", "", "###newscene###", "## n ##", ">", "<", "$$ note", "  > e <", "f $$ g <", "$$ h $$ > i"];
         let mut seed = 0x2545f4914f6cdd1du64;
         let mut pick = |n: usize| {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -1055,8 +1060,8 @@ mod tests {
                 fresh.update(&rope, 0, &marker);
                 let text = rope.to_string();
                 assert_eq!((&index.lines, &index.scenes, &index.openers, &index.closers, &index.names), (&fresh.lines, &fresh.scenes, &fresh.openers, &fresh.closers, &fresh.names), "round {round}, edit {edit}: {text:?}");
-                // The editor and the export find the same blocks. A note line is nothing to the export.
-                let lines: Vec<&str> = text.lines().map(|l| if l.starts_with('$') { "" } else { l }).collect();
+                // The editor and the export find the same blocks; the export reads lines trimmed and note-free.
+                let lines: Vec<String> = text.lines().map(|l| notes::line_prose(l, &marker, false).trim().to_owned()).collect();
                 let export = quote_lines(&lines);
                 for (l, line) in lines.iter().enumerate().filter(|(_, line)| !line.is_empty()) {
                     assert_eq!(index.quote_span(l).is_some(), export[l].is_some(), "round {round}, line {l} {line:?} of {text:?}");

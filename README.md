@@ -4,8 +4,8 @@ A small, fast, native editor for writing a novel. No web view, no JustWrite acco
 server: one window, your manuscript, and a file you own. Saving to your own Nextcloud, OneDrive or
 Google Drive is optional and off until you connect one.
 
-JustWrite keeps a book as a project (`.jw`, a plain ZIP) with a **Manuscript** of parts and
-chapters and a **Notes & research** section of pages. It conceals the `*` and `**` markers while
+JustWrite keeps a book as a project (`.jw`, a plain ZIP) with a **Manuscript** of chapters and a
+**Notes & research** section of pages. It conceals the `*` and `**` markers while
 you write, keeps your private notes out of the export, lets you leave review comments on passages,
 keeps a history of snapshots you can compare and restore, and exports to a manuscript in Word, a
 print-ready PDF, an EPUB 3 or plain text, with a paged preview inside the app.
@@ -43,13 +43,13 @@ From the tab a snapshot can be compared with the text now, restored, renamed or 
 Ctrl+Shift+H opens the full view: compare any two snapshots (notes and comment changes can be
 hidden), restore one chapter, or work on a separate *line* (an alternate ending, say) and switch
 between lines. Restoring never destroys anything; it saves what was there first and records the
-restore as a new snapshot. Old automatic snapshots are thinned out; manual ones are always kept,
+restore as a new snapshot; Restore asks for a second click. Old automatic snapshots are thinned out; manual ones are always kept,
 unless *Trim* is told to remove them: it keeps one snapshot per hour, day or week, or none.
 
 ## Export
 
 Ctrl+E opens the export dialog: the whole manuscript, the current chapter, chosen chapters or any
-snapshot; notes stripped or kept; comments left out, as Word comments or as an appendix; title page,
+snapshot of any line; notes stripped or kept; comments left out, as Word comments or as an appendix; title page,
 contents, dedication, acknowledgments, about-the-author and copyright pages; and every layout value
 (page size, margins, fonts, spacing, running heads, chapter openings, drop caps…). Save a setting
 as your own preset. The built-in presets are:
@@ -62,7 +62,8 @@ as your own preset. The built-in presets are:
 | Markdown, plain text | md, txt | |
 
 The preview (Ctrl+Alt+P) lays the book out with the same typesetter that writes the PDF and shows
-the pages in the app. Publishing details (author, ISBN, blurb, dedication…) are on the *Book
+the pages in the app. The *Preview* button above the text shows the pages of the open chapter
+beside it; they follow the text as you type. Publishing details (author, ISBN, blurb, dedication…) are on the *Book
 details* page in the Project menu.
 
 ## Import
@@ -76,8 +77,8 @@ headings, at lines matching a pattern, or at page breaks; lines that start with 
 A project is one `.jw` file, a ZIP of text and JSON ([format](docs/FORMAT.md)). While you work
 JustWrite keeps an unpacked working copy with a journal and rewrites the `.jw` atomically when
 you save, when you close, and every few minutes, so a crash or a power cut loses nothing. A lock file
-warns you before you open a project that is already open on another computer. Everything stays on
-your machine.
+warns you before you open a project that is already open on another computer. Unless you connect a
+cloud service, nothing leaves your machine.
 
 ## Keys
 
@@ -115,7 +116,7 @@ cargo build --release
 ./target/release/justwrite novel.jw   # opens (or creates) a project
 ```
 
-Rust 2024 (1.85 or newer). On Linux you also need the usual windowing libraries (X11 or
+Rust 2024 (1.88 or newer). On Linux you also need the usual windowing libraries (X11 or
 Wayland, `libxkbcommon`) and, for the file dialogs, an XDG desktop portal. The program is a single
 executable; fonts and dictionaries are embedded.
 
@@ -125,8 +126,9 @@ cargo run --release --bin performance-check   # the performance gate
 justwrite --measure-startup          # first-frame time, then exits
 ```
 
-The performance gate measures a keystroke through parse, shape, raster and presentation (limit
-5 ms) and 60 Hz scrolling on 1 MB, 100 MB and a 10 MB single line, and, with notes, comments and
+The performance gate measures a keystroke through edit, parse, shape, CPU raster and the copy to the
+frame buffer (limit 5 ms; the presentation by the operating system and the background re-index are
+not timed) and 60 Hz scrolling on 1 MB, 100 MB and a 10 MB single line, and, with notes, comments and
 history involved, large manuscripts (hundreds of chapters) and deep history (hundreds of
 snapshots). One stress case, a 10 MB single line across a 2560 × 1440 window, is held to 12 ms instead
 of 5 ms because drawing its fifteen thousand glyphs alone takes more than half the budget; the
@@ -140,7 +142,7 @@ original editor this one is derived from measures the same on the same machine. 
 * **macOS:** `packaging/macos/Info.plist` declares the document type; `packaging/macos/bundle.sh`
   builds `JustWrite.app`. Opening a file from Finder needs the Apple-event hook that the
   windowing library used here does not yet provide on macOS; until then, dropping a `.jw` on the
-  window or the Dock icon, or File ▸ Open, works.
+  window, or File ▸ Open, works. A drop on the Dock icon does nothing.
 * **Linux:** `packaging/linux/justwrite.desktop` and `justwrite-mime.xml`.
 
 The icon is `assets/logo/1-open-book.svg`; `tools/make_icons.sh` makes the icon files of every platform from it.

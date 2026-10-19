@@ -84,14 +84,12 @@ fn furniture(doc: &Doc, preset: &Preset) -> Furniture {
     let alternating = preset.running_head == RunningHead::Alternating || preset.page_numbers == PageNumbers::FooterOutside;
     let number_in_head = matches!(preset.running_head, RunningHead::SurnameTitlePage);
     let mut header_default = head_text(false);
-    let header_even = head_text(true);
+    let mut header_even = head_text(true);
     if preset.page_numbers == PageNumbers::HeaderRight && !number_in_head {
+        // On every page under the running head, as in the PDF.
         let numbering = format!("<w:p>{}{page}</w:p>", align("right"));
-        header_default = match header_default {
-            Some(h) if preset.running_head != RunningHead::Alternating => Some(h + &numbering),
-            Some(h) => Some(h),
-            None => Some(numbering),
-        };
+        header_default = Some(header_default.unwrap_or_default() + &numbering);
+        header_even = header_even.map(|h| h + &numbering);
     }
     let footer = |outside_left: bool| -> Option<String> {
         let footer_p = |jc: &str| format!("<w:p><w:pPr><w:pStyle w:val=\"Footer\"/><w:jc w:val=\"{jc}\"/></w:pPr>{page}</w:p>");
@@ -309,7 +307,8 @@ pub fn write(doc: &Doc, preset: &Preset) -> io::Result<Vec<u8>> {
     let per_chapter = !preset.head_on_chapter_start && furniture.default_header.is_some();
     for (i, chapter) in doc.chapters.iter().enumerate() {
         if per_chapter && i > 0 {
-            w.end_section(true, true, false);
+            // The first chapter's section starts the page numbers at 1.
+            w.end_section(true, true, i == 1);
         }
         w.chapter(chapter, preset, i == 0 && has_front || per_chapter && i > 0);
     }
@@ -320,7 +319,6 @@ pub fn write(doc: &Doc, preset: &Preset) -> io::Result<Vec<u8>> {
     }
     // The last section; numbering restarts here when it is the first of the chapters.
     let last = w.sect_pr(true, per_chapter, !per_chapter || doc.chapters.len() <= 1);
-    let last = if !has_front && per_chapter && doc.chapters.len() > 1 { last.replace("<w:titlePg/>", "<w:titlePg/>") } else { last };
     let document = part_xml("document", "", &format!("<w:body>{}{last}</w:body>", w.body));
 
     let mut comments_xml = String::new();
@@ -328,6 +326,10 @@ pub fn write(doc: &Doc, preset: &Preset) -> io::Result<Vec<u8>> {
         let author = if doc.author.is_empty() { "JustWrite".to_owned() } else { doc.author.clone() };
         let initials: String = author.split_whitespace().filter_map(|s| s.chars().next()).take(3).collect();
         for (i, c) in doc.comments.iter().enumerate() {
+            // A comment whose range was never placed in the text has nothing to point at.
+            if !w.body.contains(&format!("<w:commentReference w:id=\"{i}\"/>")) {
+                continue;
+            }
             let tag = if c.tag.is_empty() { String::new() } else { format!("[{}] ", c.tag) };
             let mut paragraphs = format!(
                 "<w:p><w:pPr><w:pStyle w:val=\"CommentText\"/></w:pPr><w:r><w:rPr><w:rStyle w:val=\"CommentReference\"/></w:rPr><w:annotationRef/></w:r>{}</w:p>",
@@ -458,7 +460,7 @@ impl Writer<'_> {
             self.paragraph("TitleInfo", "<w:jc w:val=\"right\"/>", &text_run(&super::preset::rounded_words(doc.words, doc.language), ""));
         }
         let drop = (self.text_height as f32 * if preset.title_page_contact { 0.28 } else { 0.30 }) as i64;
-        self.paragraph("Title", &format!("<w:spacing w:before=\"{drop}\" w:after=\"0\"/>"), &text_run(&doc.title.to_uppercase(), &if preset.title_page_contact { "<w:rPr><w:b/></w:rPr>".to_owned() } else { "<w:rPr><w:b/></w:rPr>".to_owned() }));
+        self.paragraph("Title", &format!("<w:spacing w:before=\"{drop}\" w:after=\"0\"/>"), &text_run(&doc.title.to_uppercase(), "<w:rPr><w:b/></w:rPr>"));
         if !doc.subtitle.is_empty() {
             self.paragraph("Title", "", &text_run(&doc.subtitle, ""));
         }
@@ -500,6 +502,14 @@ impl Writer<'_> {
         }
         let (number, title) = heading_lines(chapter, preset, doc.language);
         let after_part = chapter.part.is_some() && preset.part_headings;
+        let mut ppr = String::new();
+        // A part has a page of its own, as in the PDF.
+        if preset.chapter_new_page && (after_part || !first_in_section) {
+            ppr.push_str("<w:pageBreakBefore/>");
+        }
+        if !after_part || preset.chapter_new_page {
+            ppr.push_str(&format!("<w:spacing w:before=\"{drop}\"/>"));
+        }
         if number.is_some() || title.is_some() {
             let mut content = String::new();
             if let Some(n) = &number {
@@ -511,17 +521,13 @@ impl Writer<'_> {
                 }
                 content.push_str(&text_run(t, ""));
             }
-            let mut ppr = String::new();
-            if preset.chapter_new_page && !first_in_section && !after_part {
-                ppr.push_str("<w:pageBreakBefore/>");
-            }
-            if !after_part {
-                ppr.push_str(&format!("<w:spacing w:before=\"{drop}\"/>"));
-            }
             self.paragraph("Heading1", &ppr, &content);
             if !preset.chapter_ornament.is_empty() {
                 self.paragraph("Matter", "", &text_run(&preset.chapter_ornament, ""));
             }
+        } else {
+            // No heading: the page break and the sink ride on the ornament, or an empty line.
+            self.paragraph("Matter", &ppr, &text_run(&preset.chapter_ornament, ""));
         }
         self.after_break = true;
         for block in &chapter.blocks {
@@ -664,7 +670,7 @@ pub(crate) mod tests {
         assert!(document.contains("<w:i/>") && !document.contains("cut this") && !document.contains("lighthouse"));
         assert_eq!(doc.chapters.len(), 3);
         // Chapter headings carry the number and the title in one paragraph.
-        assert!(document.contains("Chapter 2</w:t></w:r><w:r><w:br/></w:r><w:r><w:t xml:space=\"preserve\">The Storm"));
+        assert!(document.contains("Chapter 1</w:t></w:r><w:r><w:br/></w:r><w:r><w:t xml:space=\"preserve\">The Storm"));
         // The title page is its own section without a running head.
         assert!(document.contains("<w:sectPr><w:type w:val=\"nextPage\"/>"));
         assert!(document.matches("<w:sectPr>").count() == 2);

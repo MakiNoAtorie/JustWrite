@@ -250,6 +250,9 @@ impl Renderer for CpuRenderer {
             width: self.width,
             height: self.height,
         });
+        if clipped.width == 0 || clipped.height == 0 {
+            return;
+        }
         for row in clipped.y.max(0)..clipped.y.max(0) + clipped.height as i32 {
             let start = row as usize * self.width as usize + clipped.x.max(0) as usize;
             for pixel in &mut self.pixels[start..start + clipped.width as usize] {
@@ -305,5 +308,15 @@ impl Renderer for CpuRenderer {
             bounds.height = (bottom - bounds.y) as u32;
         }
         vec![bounds]
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shade_past_the_right_edge_does_nothing() {
+        let mut renderer = CpuRenderer::default();
+        renderer.resize(10, 10);
+        renderer.shade(Rect { x: 15, y: 5, width: 4, height: 4 }, 0, 128);
     }
 }

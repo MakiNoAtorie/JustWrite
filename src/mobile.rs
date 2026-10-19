@@ -51,7 +51,7 @@ fn load(data: &Path, jw: &Path) -> Result<(Project, History), String> {
 /// The projects of the cloud folder and those already on this device. With no network, the
 /// second ones alone, so the author can go on writing.
 pub fn projects(data: &Path) -> Result<Vec<String>, String> {
-    let here = fs::read_dir(data.join(PROJECTS)).into_iter().flatten().flatten().filter_map(|entry| entry.file_name().into_string().ok()).filter(|name| name.ends_with(".jw"));
+    let here = fs::read_dir(data.join(PROJECTS)).into_iter().flatten().flatten().filter_map(|entry| entry.file_name().into_string().ok()).filter(|name| name.to_ascii_lowercase().ends_with(".jw"));
     let mut names: Vec<String> = here.collect();
     match cloud::list(data, &Ids::default()) {
         Ok(cloud) => names.extend(cloud),
@@ -166,6 +166,14 @@ impl Session {
                     }
                 }
                 Synced::Conflict(name) => {
+                    // On the phone a file has its cloud name: this project takes the new one, and the
+                    // cloud file of the old name can be opened from the list.
+                    let moved = jw.with_file_name(&name);
+                    cloud::rename(&self.data, &jw, &moved)?;
+                    let (project, history) = load(&self.data, &moved)?;
+                    std::mem::replace(&mut self.project, project).abandon();
+                    self.history = history;
+                    round.changed = true;
                     round.message = format!("Cloud: another project has this name in the cloud. This one is now “{name}” there.");
                     return Ok(round);
                 }
@@ -235,7 +243,11 @@ pub unsafe extern "C" fn jw_open(data: *const c_char, name: *const c_char) -> *m
             let _ = open.close();
         }
         let session = match &mut *slot {
-            Some(session) => session,
+            Some(session) => {
+                // A new connection dropped every link; `Session::load`, which links, is not run here.
+                let _ = cloud::link(Path::new(&data), &session.project.path);
+                session
+            }
             empty => empty.insert(Session::load(Path::new(&data), &name)?),
         };
         Ok(session.tree())
@@ -386,6 +398,44 @@ mod tests {
         desk.abandon();
         assert_eq!(load(desk_data.path(), &jw).unwrap().0.read_text(&second).unwrap(), "After the new connection.
 ");
+    }
+
+    #[test]
+    fn a_conflict_on_the_phone_takes_the_new_name() {
+        let base = cloud::tests::server();
+        let (desk_data, phone_data, folder, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        cloud::tests::sign_in_to(&base, desk_data.path());
+        cloud::tests::sign_in_to(&base, phone_data.path());
+        let jw = folder.path().join("Novel.jw");
+        let mut desk = Project::create(desk_data.path(), &jw, "Novel").unwrap();
+        desk.pack(false).unwrap();
+        desk.abandon();
+        cloud::link(desk_data.path(), &jw).unwrap();
+        assert_eq!(cloud::sync(desk_data.path(), &Ids::default(), &jw).unwrap(), Synced::Uploaded);
+        let mut phone = Session::open(phone_data.path(), "Novel.jw").unwrap();
+
+        // Another project takes the name in the cloud while the phone writes.
+        cloud::sync(desk_data.path(), &Ids::default(), &jw).unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+        let mut another = Project::create(desk_data.path(), &other.path().join("Novel.jw"), "Another").unwrap();
+        another.pack(false).unwrap();
+        another.abandon();
+        fs::copy(other.path().join("Novel.jw"), &jw).unwrap();
+        assert_eq!(cloud::sync(desk_data.path(), &Ids::default(), &jw).unwrap(), Synced::Uploaded);
+        let chapter = phone.tree()[0]["id"].as_str().unwrap().to_owned();
+        phone.write(&chapter, "Written on the phone.\n").unwrap();
+        let round = phone.sync().unwrap();
+        assert!(round.changed && round.message.starts_with("Cloud: another project has this name"), "{round:?}");
+        let name = phone.project.path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("Novel (conflict, "), "{name}");
+        assert_eq!(phone.read(&chapter).unwrap(), "Written on the phone.\n");
+        assert_eq!(phone.sync().unwrap(), Round::default());
+        phone.close().unwrap();
+
+        // The cloud file of the old name opens as the other project.
+        let phone = Session::open(phone_data.path(), "Novel.jw").unwrap();
+        assert_eq!(phone.project.manifest.title, "Another");
+        phone.close().unwrap();
     }
 
     /// The phone's path against a real Nextcloud server, with an app password from its web

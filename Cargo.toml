@@ -2,6 +2,8 @@
 name = "justwrite"
 version = "0.1.0"
 edition = "2024"
+# Let chains in `if`.
+rust-version = "1.88"
 description = "A light native desktop app for writing fiction manuscripts"
 license = "MIT"
 
@@ -26,6 +28,7 @@ regex-lite = "0.1"
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 sha2 = "0.11"
 getrandom = "0.3"
+unicode-segmentation = "1.13"
 
 # The desktop interface. The iOS build is the library without it.
 [target.'cfg(not(target_os = "ios"))'.dependencies]
@@ -48,8 +51,9 @@ keyring = "4"
 keyring-core = "1"
 apple-native-keyring-store = { version = "1", features = ["protected"] }
 
-# The icon of the Windows program file.
-[target.'cfg(windows)'.build-dependencies]
+# The icon of the Windows program file. For every host: a Windows build made on a Mac or Linux
+# gets its icon too.
+[build-dependencies]
 winresource = "0.1"
 
 [profile.release]

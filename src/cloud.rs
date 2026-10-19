@@ -7,7 +7,7 @@ use crate::{
     jw::archive::{self, Stamp},
     platform,
 };
-use quick_xml::{Reader, events::Event};
+use quick_xml::{Reader, escape::resolve_xml_entity, events::Event};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -23,8 +23,9 @@ use std::{
 
 const FOLDER: &str = "JustWrite";
 const STATE: &str = "cloud.json";
-/// The other computer's version, downloaded for a merge.
-const INCOMING: &str = "cloud-incoming.jw";
+/// The other computer's version, downloaded for a merge; a name of its own for each sync, as a
+/// closing project's last sync can run beside the poll.
+const INCOMING: &str = "cloud-incoming";
 const SECRET: &str = "cloud";
 const GRAPH: &str = "https://graph.microsoft.com/v1.0/me/drive/special/approot";
 const DRIVE: &str = "https://www.googleapis.com/drive/v3/files";
@@ -219,7 +220,11 @@ impl Reply {
         serde_json::from_slice(&self.body).unwrap_or(Value::Null)
     }
     fn error(&self, what: &str) -> String {
-        format!("Cloud: {what} failed (HTTP {})", self.status)
+        // OneDrive and Google Drive say why in the body, for example a character a name may not hold.
+        match self.json()["error"]["message"].as_str() {
+            Some(why) => format!("Cloud: {what} failed (HTTP {}: {why})", self.status),
+            None => format!("Cloud: {what} failed (HTTP {})", self.status),
+        }
     }
 }
 
@@ -228,25 +233,58 @@ static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
         .http_status_as_error(false)
         .allow_non_standard_methods(true)
         .timeout_global(Some(Duration::from_secs(600)))
-        // A dead network must answer soon: on the phone the editor waits for the sync.
+        // A dead network must answer soon: on the phone the editor waits for the sync. A server
+        // may think a while over an upload before it answers; the bodies have the global limit.
         .timeout_resolve(Some(Duration::from_secs(15)))
         .timeout_connect(Some(Duration::from_secs(15)))
-        .user_agent(format!("JustWrite ({})", platform::machine_name()))
+        .timeout_send_request(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        // A Nextcloud behind a proxy that redirects on the same host still gets the sign-in.
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::SameHost)
+        .user_agent(concat!("JustWrite/", env!("CARGO_PKG_VERSION")))
         .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
         .build()
         .into()
 });
 
+/// The scheme, host and port of an address.
+fn origin(url: &str) -> &str {
+    let host = url.find("://").map_or(0, |at| at + 3);
+    &url[..url[host..].find('/').map_or(url.len(), |at| host + at)]
+}
+
+/// ureq turns PROPFIND, MOVE, DELETE and the like into a GET without body on a 301 or 302, so
+/// other methods than GET follow their redirects here: the same method, headers and body, on the
+/// same host only, five times at most.
 fn http(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<Reply, String> {
+    let mut url = url.to_owned();
+    for _ in 0..=5 {
+        let reply = http_once(method, &url, headers, body)?;
+        let next = match (method, reply.status, reply.location.as_deref()) {
+            (_, 301 | 302 | 307 | 308, Some(location)) if method != "GET" => match location {
+                path if path.starts_with('/') => Some(format!("{}{path}", origin(&url))),
+                full if origin(full) == origin(&url) => Some(full.to_owned()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(next) = next else { return Ok(reply) };
+        url = next;
+    }
+    Err("Cloud: the server sent the request on too many times".into())
+}
+
+fn http_once(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<Reply, String> {
     let mut request = ureq::http::Request::builder().method(method).uri(url);
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
     let offline = |e: ureq::Error| format!("Cloud: offline ({e})");
     let invalid = |e: ureq::http::Error| format!("Cloud: {e}");
+    let redirects = if method == "GET" { 10 } else { 0 };
     let mut response = match body {
-        Some(bytes) => AGENT.run(request.body(bytes).map_err(invalid)?),
-        None => AGENT.run(request.body(()).map_err(invalid)?),
+        Some(bytes) => AGENT.run(AGENT.configure_request(request.body(bytes).map_err(invalid)?).max_redirects(redirects).build()),
+        None => AGENT.run(AGENT.configure_request(request.body(()).map_err(invalid)?).max_redirects(redirects).build()),
     }
     .map_err(offline)?;
     let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
@@ -284,6 +322,10 @@ fn endpoints(provider: Provider) -> Endpoints {
 
 /// The access token and when it stops being valid.
 static TOKEN: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+/// When Nextcloud last refused the app password. Its brute-force protection counts every
+/// refusal, also against the user's other apps, so the poll stays away a while.
+static REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
+const REFUSED_PAUSE: Duration = Duration::from_secs(15 * 60);
 
 // Tests sign in with this and leave the system's secret store alone.
 #[cfg(test)]
@@ -320,11 +362,12 @@ fn token(provider: Provider, ids: &Ids, grant: &[(&str, &str)]) -> Result<String
         let why = json["error_description"].as_str().or(json["error"].as_str()).unwrap_or("no token");
         return Err(format!("Cloud: sign-in failed ({}). Connect again.", why.lines().next().unwrap_or(why)));
     };
+    // Kept before the refresh token is stored: when the store fails, the next call need not refresh again.
+    let life = json["expires_in"].as_u64().unwrap_or(3600).saturating_sub(60);
+    *TOKEN.lock().unwrap() = Some((access.to_owned(), Instant::now() + Duration::from_secs(life)));
     if let Some(refresh) = json["refresh_token"].as_str() {
         store_secret(refresh)?;
     }
-    let life = json["expires_in"].as_u64().unwrap_or(3600).saturating_sub(60);
-    *TOKEN.lock().unwrap() = Some((access.to_owned(), Instant::now() + Duration::from_secs(life)));
     Ok(access.to_owned())
 }
 
@@ -397,7 +440,15 @@ fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String, String> 
 /// A server address is used over HTTPS only; the app password would travel unprotected otherwise.
 fn https(address: &str) -> Result<String, String> {
     let address = address.trim().trim_end_matches('/');
-    let address = if address.contains("://") { address.to_owned() } else { format!("https://{address}") };
+    let address = match address.split_once("://") {
+        Some((scheme, rest)) => format!("{}://{rest}", scheme.to_ascii_lowercase()),
+        None => format!("https://{address}"),
+    };
+    // An address pasted from the browser, such as `…/index.php/apps/files/?dir=/`.
+    let address = match address.find("/index.php/apps/").or(address.find("/apps/files")) {
+        Some(at) => address[..at].to_owned(),
+        None => address,
+    };
     if address.len() > 8 && address.starts_with("https://") {
         Ok(address)
     } else {
@@ -425,8 +476,13 @@ fn nextcloud_login(server: &str) -> Result<Account, String> {
         let Ok(reply) = http("POST", &endpoint, &[("Content-Type", "application/x-www-form-urlencoded")], Some(body.as_bytes())) else { continue };
         let json = reply.json();
         if let (200, Some(server), Some(user), Some(password)) = (reply.status, json["server"].as_str(), json["loginName"].as_str(), json["appPassword"].as_str()) {
-            store_secret(password)?;
-            return Ok(Account { provider: Provider::Nextcloud, server: https(server)?, login: user.to_owned(), user: String::new(), folder: String::new() });
+            let account = Account { provider: Provider::Nextcloud, server: https(server)?, login: user.to_owned(), user: String::new(), folder: String::new() };
+            if let Err(error) = store_secret(password) {
+                // Not kept, so taken back: it would stay on the server, never used.
+                revoke(&account, password);
+                return Err(error);
+            }
+            return Ok(account);
         }
     }
     Err("Cloud: the sign-in took too long".into())
@@ -459,6 +515,14 @@ fn multistatus(xml: &str) -> Vec<(String, String)> {
             }
             Ok(Event::Text(t)) if field == 1 => href.push_str(&t.xml10_content()),
             Ok(Event::Text(t)) if field == 2 => etag.push_str(&t.xml10_content()),
+            // `&amp;`, `&quot;` and `&#38;` come as events of their own.
+            Ok(Event::GeneralRef(r)) if field != 0 => {
+                let text = match r.resolve_char_ref() {
+                    Ok(Some(c)) => c.to_string(),
+                    _ => resolve_xml_entity(&r).unwrap_or_default().to_owned(),
+                };
+                if field == 1 { &mut href } else { &mut etag }.push_str(&text);
+            }
             Ok(Event::End(e)) => {
                 field = 0;
                 if e.local_name().as_ref() == "response" {
@@ -478,6 +542,9 @@ fn multistatus(xml: &str) -> Vec<(String, String)> {
 impl Client {
     fn open(account: &Account, ids: &Ids) -> Result<Self, String> {
         let auth = if account.provider == Provider::Nextcloud {
+            if REFUSED.lock().unwrap().is_some_and(|at| at.elapsed() < REFUSED_PAUSE) {
+                return Err("Cloud: the server refused the app password. Connect again.".into());
+            }
             format!("Basic {}", base64(format!("{}:{}", account.login, stored_secret()?).as_bytes(), false))
         } else {
             let cached = TOKEN.lock().unwrap().clone().filter(|(_, until)| Instant::now() < *until);
@@ -496,6 +563,9 @@ impl Client {
         if reply.status == 401 {
             // The next look asks for a new access token first.
             *TOKEN.lock().unwrap() = None;
+            if self.account.provider == Provider::Nextcloud {
+                *REFUSED.lock().unwrap() = Some(Instant::now());
+            }
             return Err("Cloud: the sign-in was refused. If this stays, connect again.".into());
         }
         Ok(reply)
@@ -542,6 +612,23 @@ impl Client {
         Ok(files[0]["id"].as_str().map(|id| (id.to_owned(), files[0]["headRevisionId"].as_str().unwrap_or("").to_owned())))
     }
 
+    /// After an upload over version `known`: when another version came in between, it was
+    /// overwritten. It is kept for good in the file's revision list (Drive drops old ones after
+    /// 30 days) and the author is told; the next sync merges as for any change on both sides.
+    // ponytail: the first 1000 revisions; follow the next-page link if a file grows past that.
+    fn google_check(&self, id: &str, known: &str, tag: &str) -> Result<(), String> {
+        let reply = self.call("GET", &format!("{}/{id}/revisions?fields=revisions(id)&pageSize=1000", self.drive), &[], None)?;
+        // Best effort: an answer that cannot be read is no proof of a lost version.
+        let ids: Vec<String> = reply.json()["revisions"].as_array().into_iter().flatten().filter_map(|r| r["id"].as_str().map(str::to_owned)).collect();
+        let Some(before) = ids.iter().position(|r| r == tag).and_then(|at| at.checked_sub(1)).map(|at| &ids[at]) else { return Ok(()) };
+        if before == known {
+            return Ok(());
+        }
+        let keep = json!({ "keepForever": true }).to_string();
+        let _ = self.call("PATCH", &format!("{}/{id}/revisions/{before}?fields=id", self.drive), &[("Content-Type", "application/json")], Some(keep.as_bytes()));
+        Err("Cloud: another computer saved to Google Drive at the same moment. Its version is kept in the file's version history; the next sync merges the two.".into())
+    }
+
     /// The version tag of a file in the cloud folder; `None` when it is not there.
     fn stat(&self, name: &str) -> Result<Option<String>, String> {
         match self.account.provider {
@@ -572,7 +659,7 @@ impl Client {
             }
             Provider::GoogleDrive => names(&self.google_query(&format!("'{}' in parents and trashed = false", self.account.folder), "name")?),
         };
-        found.retain(|name| name.ends_with(".jw"));
+        found.retain(|name| name.to_ascii_lowercase().ends_with(".jw"));
         found.sort();
         Ok(found)
     }
@@ -626,9 +713,9 @@ impl Client {
                 }
             }
             Provider::GoogleDrive => {
+                // Drive has no conditional upload: the version is checked before the upload and
+                // again after it, see `google_check`.
                 let found = self.google_find(name)?;
-                // ponytail: Drive has no conditional upload. A change between this check and the upload
-                // is overwritten; it stays in the file's revision list.
                 if found.as_ref().map(|(_, tag)| tag.as_str()) != known {
                     return Ok(None);
                 }
@@ -641,14 +728,22 @@ impl Client {
                     }
                 };
                 let Some(session) = start.location.as_deref().filter(|_| start.ok()) else { return Err(start.error("uploading")) };
+                // Checked again just before the bytes go: the window is the upload itself.
+                if self.google_find(name)?.as_ref().map(|(_, tag)| tag.as_str()) != known {
+                    return Ok(None);
+                }
                 let reply = self.call("PUT", session, &[binary], Some(bytes))?;
                 if !reply.ok() {
                     return Err(reply.error("uploading"));
                 }
-                match reply.json()["headRevisionId"].as_str() {
-                    Some(tag) => Ok(Some(tag.to_owned())),
-                    None => self.stat(name),
+                let tag = match reply.json()["headRevisionId"].as_str() {
+                    Some(tag) => Some(tag.to_owned()),
+                    None => self.stat(name)?,
+                };
+                if let (Some((id, _)), Some(known), Some(tag)) = (&found, known, &tag) {
+                    self.google_check(id, known, tag)?;
                 }
+                Ok(tag)
             }
         }
     }
@@ -663,15 +758,22 @@ pub fn connect(data: &Path, provider: Provider, server: &str, ids: &Ids) -> Resu
         Provider::Nextcloud => drop(https(server)?),
         _ => drop(ids.of(provider)?),
     }
-    disconnect(data);
-    let account = match provider {
-        Provider::Nextcloud => nextcloud_login(server)?,
-        _ => {
-            sign_in(provider, ids)?;
-            Account { provider, server: String::new(), login: String::new(), user: String::new(), folder: String::new() }
-        }
-    };
-    establish(data, account, ids)
+    let (done, old) = replacing(data, || {
+        let account = match provider {
+            Provider::Nextcloud => nextcloud_login(server)?,
+            _ => {
+                sign_in(provider, ids)?;
+                Account { provider, server: String::new(), login: String::new(), user: String::new(), folder: String::new() }
+            }
+        };
+        establish(data, account, ids)
+    })?;
+    // ponytail: Google takes back the whole grant of the app, so also the new sign-in when it is
+    // the same account; an old Google sign-in is left to lapse. Compare the accounts if that matters.
+    if let Some((account, secret)) = old.filter(|(account, _)| !(account.provider == Provider::GoogleDrive && provider == Provider::GoogleDrive)) {
+        revoke(&account, &secret);
+    }
+    Ok(done)
 }
 
 /// Connects to Nextcloud with an app password made in its web settings, where the browser sign-in
@@ -679,8 +781,29 @@ pub fn connect(data: &Path, provider: Provider, server: &str, ids: &Ids) -> Resu
 /// user's: it is not taken back on the server when the connection is replaced.
 pub fn connect_with_password(data: &Path, server: &str, login: &str, password: &str) -> Result<String, String> {
     let account = Account { provider: Provider::Nextcloud, server: https(server)?, login: login.trim().to_owned(), user: String::new(), folder: String::new() };
-    store_secret(password.trim())?;
-    establish(data, account, &Ids::default())
+    replacing(data, || {
+        store_secret(password.trim())?;
+        establish(data, account, &Ids::default())
+    })
+    .map(|(done, _)| done)
+}
+
+/// Runs a new sign-in over the current connection. When it fails, the old sign-in is stored
+/// again and the connection and its links stay. Gives the old account and secret when it worked
+/// and the secret changed, for taking back.
+fn replacing(data: &Path, sign_in: impl FnOnce() -> Result<String, String>) -> Result<(String, Option<(Account, String)>), String> {
+    let old = State::load(data).account.zip(stored_secret().ok());
+    *REFUSED.lock().unwrap() = None;
+    match sign_in() {
+        Ok(done) => Ok((done, old.filter(|(_, secret)| stored_secret().ok().as_ref() != Some(secret)))),
+        Err(error) => {
+            *TOKEN.lock().unwrap() = None;
+            if let Some((_, secret)) = old {
+                let _ = store_secret(&secret);
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Checks the sign-in, makes the cloud folder and records the connection, with no links.
@@ -713,28 +836,31 @@ fn establish(data: &Path, mut account: Account, ids: &Ids) -> Result<String, Str
 
 /// Forgets the connection and every link, and takes back the sign-in where the service allows it.
 pub fn disconnect(data: &Path) -> String {
-    if let Some(account) = State::load(data).account {
-        match account.provider {
-            Provider::Nextcloud => {
-                if let Ok(client) = Client::open(&account, &Ids::default()) {
-                    let _ = client.call("DELETE", &format!("{}/ocs/v2.php/core/apppassword", account.server), &[("OCS-APIRequest", "true")], None);
-                }
-            }
-            Provider::GoogleDrive => {
-                if let Ok(refresh) = stored_secret() {
-                    let _ = http("POST", "https://oauth2.googleapis.com/revoke", &[("Content-Type", "application/x-www-form-urlencoded")], Some(form(&[("token", &refresh)]).as_bytes()));
-                }
-            }
-            // Microsoft has no call for this; the sign-in ends when it is not used.
-            Provider::OneDrive => {}
-        }
+    if let (Some(account), Ok(secret)) = (State::load(data).account, stored_secret()) {
+        revoke(&account, &secret);
     }
     if let Ok(entry) = platform::secret(SECRET) {
         let _ = entry.delete_credential();
     }
     *TOKEN.lock().unwrap() = None;
+    *REFUSED.lock().unwrap() = None;
     let _ = State::default().save(data);
     "Cloud: disconnected".into()
+}
+
+/// Takes back a sign-in where the service allows it.
+fn revoke(account: &Account, secret: &str) {
+    match account.provider {
+        Provider::Nextcloud => {
+            let auth = format!("Basic {}", base64(format!("{}:{secret}", account.login).as_bytes(), false));
+            let _ = http("DELETE", &format!("{}/ocs/v2.php/core/apppassword", account.server), &[("Authorization", &auth), ("OCS-APIRequest", "true")], None);
+        }
+        Provider::GoogleDrive => {
+            let _ = http("POST", "https://oauth2.googleapis.com/revoke", &[("Content-Type", "application/x-www-form-urlencoded")], Some(form(&[("token", secret)]).as_bytes()));
+        }
+        // Microsoft has no call for this; the sign-in ends when it is not used.
+        Provider::OneDrive => {}
+    }
 }
 
 fn connected(data: &Path, ids: &Ids) -> Result<(State, Client), String> {
@@ -769,6 +895,20 @@ pub fn link(data: &Path, jw: &Path) -> Result<(), String> {
     state.save(data)
 }
 
+/// Moves a local project to `to`, its link with it. `to` must not be there.
+pub fn rename(data: &Path, from: &Path, to: &Path) -> Result<(), String> {
+    if to.exists() {
+        return Err(format!("Cloud: {} is there already", to.display()));
+    }
+    let from_key = key(from);
+    fs::rename(from, to).map_err(io)?;
+    let mut state = State::load(data);
+    if let Some(link) = state.links.remove(&from_key) {
+        state.links.insert(key(to), link);
+    }
+    state.save(data)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Synced {
     NotLinked,
@@ -788,7 +928,7 @@ pub enum Synced {
 pub fn sync(data: &Path, ids: &Ids, jw: &Path) -> Result<Synced, String> {
     let state = State::load(data);
     let (Some(account), Some(mut link)) = (state.account.clone(), state.links.get(&key(jw)).cloned()) else { return Ok(Synced::NotLinked) };
-    let outcome = sync_link(&Client::open(&account, ids)?, &mut link, jw, &data.join(INCOMING))?;
+    let outcome = sync_link(&Client::open(&account, ids)?, &mut link, jw, &data.join(format!("{INCOMING}-{}.jw", random(6))))?;
     if !matches!(outcome, Synced::Nothing | Synced::Incoming(..)) {
         // Read again: the transfer can take minutes and the file may have changed meanwhile.
         let mut state = State::load(data);
@@ -832,9 +972,9 @@ fn sync_link(client: &Client, link: &mut Link, jw: &Path, incoming: &Path) -> Re
             }
             let _ = fs::remove_file(incoming);
             let (bytes, stamp) = read(jw)?;
+            let stem = if link.name.to_ascii_lowercase().ends_with(".jw") { &link.name[..link.name.len() - 3] } else { &link.name };
             let name = format!(
-                "{} (conflict, {}, {}).jw",
-                link.name.trim_end_matches(".jw"),
+                "{stem} (conflict, {}, {}).jw",
                 platform::machine_name(),
                 jiff::Zoned::now().strftime("%Y-%m-%d %H.%M.%S")
             );
@@ -887,6 +1027,49 @@ pub(crate) mod tests {
         assert_eq!(decide(&fresh, stamp, None), Action::Upload);
         // The name is taken by a file this link never saw.
         assert_eq!(decide(&fresh, stamp, Some("t1")), Action::Conflict);
+    }
+
+    #[test]
+    fn webdav_calls_follow_redirects_with_their_method() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            // The list first: `zip` would wait for a third connection otherwise.
+            for (reply, stream) in ["301 Moved\r\nLocation: /new", "207 Multi-Status"].into_iter().zip(listener.incoming()) {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut line, mut length) = (String::new(), 0);
+                reader.read_line(&mut line).unwrap();
+                seen.push(line.split_whitespace().take(2).collect::<Vec<_>>().join(" "));
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                seen.push(String::from_utf8(body).unwrap());
+                write!(stream, "HTTP/1.1 {reply}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+            seen
+        });
+        assert_eq!(http("PROPFIND", &format!("{base}/old"), &[], Some(b"<x/>")).unwrap().status, 207);
+        assert_eq!(seen.join().unwrap(), ["PROPFIND /old", "<x/>", "PROPFIND /new", "<x/>"]);
+        assert_eq!(origin("https://h.example:8443/a/b"), "https://h.example:8443");
+    }
+
+    #[test]
+    fn webdav_names_keep_their_entities() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/Tom &amp; Jerry&#39;s.jw</d:href><d:propstat><d:prop><d:getetag>&quot;a&amp;b&quot;</d:getetag></d:prop></d:propstat></d:response></d:multistatus>"#;
+        assert_eq!(multistatus(xml), [("Tom & Jerry's.jw".to_owned(), "a&b".to_owned())]);
+        assert_eq!(https("HTTPS://cloud.example/index.php/apps/files/?dir=/").unwrap(), "https://cloud.example");
+        assert_eq!(https("cloud.example/nc/apps/files").unwrap(), "https://cloud.example/nc");
     }
 
     #[test]

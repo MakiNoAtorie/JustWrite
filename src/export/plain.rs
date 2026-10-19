@@ -62,7 +62,7 @@ fn escape_runs(inlines: &[Inline]) -> Vec<Inline> {
 }
 fn escape_inline(text: &str) -> String {
     // `*` in prose is never emphasis here (it was parsed already), so it is escaped.
-    text.replace('\\', "\\\\").replace('*', "\\*").replace('`', "\\`").replace('<', "\\<").replace('>', "\\>").replace('[', "\\[").replace(']', "\\]")
+    text.replace('\\', "\\\\").replace('*', "\\*").replace('_', "\\_").replace('`', "\\`").replace('<', "\\<").replace('>', "\\>").replace('[', "\\[").replace(']', "\\]")
 }
 
 fn heading(text: &str, level: usize, style: HeadingStyle, markdown: bool, out: &mut String) {
@@ -84,7 +84,8 @@ fn paragraphs(blocks: &[Block], markdown: bool, scene_break: &str, out: &mut Str
             Block::Paragraph(inlines) => {
                 let text = if markdown { runs(&escape_runs(inlines), true) } else { runs(inlines, false) };
                 // Keep a paragraph that begins like a list or heading from becoming one.
-                let text = if markdown && text.starts_with(|c: char| c.is_ascii_digit()) && text.contains(". ") && text.find(". ") < Some(4) {
+                let digits = text.chars().take_while(char::is_ascii_digit).count();
+                let text = if markdown && digits > 0 && text[digits..].starts_with(". ") {
                     text.replacen(". ", "\\. ", 1)
                 } else if markdown && text.starts_with(['-', '+', '#', '=']) {
                     format!("\\{text}")
@@ -153,7 +154,11 @@ pub fn write(doc: &Doc, preset: &Preset) -> String {
         }
         out.push('\n');
     }
-    for chapter in &doc.chapters {
+    for (i, chapter) in doc.chapters.iter().enumerate() {
+        // Chapters without a heading are kept apart by a scene break.
+        if i > 0 && heading_line(chapter, preset, language).is_empty() {
+            paragraphs(&[Block::SceneBreak], markdown, &preset.scene_break, &mut out);
+        }
         write_chapter(chapter, doc, preset, markdown, &mut out);
     }
     matter(if language == crate::core::typography::Language::Spanish { "Agradecimientos" } else { "Acknowledgments" }, &doc.acknowledgments, preset, markdown, &mut out);
@@ -210,7 +215,7 @@ mod tests {
         assert!(text.contains("It began with a *whisper*."));
         assert!(text.contains("Then **silence** fell."));
         assert!(text.contains("\n***\n"), "scene break symbol from the preset");
-        assert!(text.contains("# Part 1: The Sea\n\n## Chapter 2: The Storm\n\n"), "{text}");
+        assert!(text.contains("# Part 1: The Sea\n\n## Chapter 1: The Storm\n\n"), "{text}");
         assert!(!text.contains("cut this") && !text.contains("lighthouse\n"), "notes are stripped");
         assert!(!text.contains("\n\n\n"), "single blank lines only");
         assert!(text.ends_with(".\n"));
@@ -223,8 +228,8 @@ mod tests {
         let doc = build(&src, &Scope::Whole, &p);
         let text = write(&doc, &p);
         assert!(text.contains("THE LONG NIGHT"));
-        assert!(text.contains("CHAPTER 2: THE STORM"));
-        assert!(text.contains("CONTENTS\n\nChapter 1: Prologue"));
+        assert!(text.contains("CHAPTER 1: THE STORM"));
+        assert!(text.contains("CONTENTS\n\nPrologue\nChapter 1: The Storm"));
         assert!(text.contains("It began with a whisper."), "no emphasis markers in plain text");
         assert!(text.contains("\n#\n"), "the manuscript scene break");
         assert!(!text.contains('*'));
@@ -256,5 +261,19 @@ mod tests {
         assert!(out.contains("\\- not a list"), "{out}");
         assert!(out.contains("1\\. not numbered"));
         assert!(out.contains("\\<b\\>tag\\</b\\> and \\[link\\](x)"));
+    }
+
+    #[test]
+    fn markdown_round_trips_backslashes_and_leading_numbers() {
+        let mut src = source();
+        let id = src.tree.leaves(crate::jw::manifest::Section::Manuscript)[0].0.id().to_owned();
+        let prose = ["C:\\dir and a \\* star", "1984. The year it began.", "- Hola, dijo.", "snake_case and _not emphasis_"];
+        src.texts.insert(id, format!("{}\n", prose.join("\n")));
+        let p = preset(preset::MARKDOWN);
+        let out = write(&build(&src, &Scope::Whole, &p), &p);
+        let back: Vec<String> = crate::import::text::read_markdown(&out).paras.into_iter().map(|p| p.text).collect();
+        for line in prose {
+            assert!(back.iter().any(|b| b == line), "{line:?} in {back:?}");
+        }
     }
 }

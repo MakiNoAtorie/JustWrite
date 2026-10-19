@@ -74,7 +74,7 @@ pub fn into_new_project(data: &Path, jw: &Path, imported: &split::Imported) -> R
 /// Adds the imported chapters at the end of an existing manuscript. Part headings are dropped:
 /// there are no parts. Word comments become review comments.
 pub fn append(project: &mut Project, imported: &split::Imported) -> Result<usize, String> {
-    let mut comments = project.work.read(COMMENTS).map(|b| CommentSet::parse(&b)).unwrap_or_default();
+    let mut comments = CommentSet::load(&project.work);
     let mut count = 0;
     for item in &imported.items {
         match item {

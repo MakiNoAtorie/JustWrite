@@ -132,7 +132,13 @@ pub fn machine_name() -> String {
             return name.to_owned();
         }
     }
-    std::process::Command::new("hostname")
+    // A Mac app gets no HOST from the Dock, and `hostname` changes with the network: the
+    // computer name in System Settings does not.
+    let mut command = std::process::Command::new(if cfg!(target_os = "macos") { "scutil" } else { "hostname" });
+    if cfg!(target_os = "macos") {
+        command.args(["--get", "ComputerName"]);
+    }
+    command
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
@@ -154,14 +160,27 @@ pub fn process_alive(pid: u32) -> bool {
     }
     use std::process::{Command, Stdio};
     let output = if cfg!(windows) {
-        Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH"]).stderr(Stdio::null()).output()
+        let mut command = Command::new("tasklist");
+        no_window(&mut command);
+        command.args(["/FI", &format!("PID eq {pid}"), "/NH"]).stderr(Stdio::null()).output()
     } else {
-        Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).output()
+        Command::new("kill").args(["-0", &pid.to_string()]).output()
     };
     match output {
         Ok(o) if cfg!(windows) => String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()),
-        Ok(o) => o.status.success(),
+        // Another user's process cannot be signalled, but it is alive.
+        Ok(o) => o.status.success() || String::from_utf8_lossy(&o.stderr).contains("not permitted"),
         Err(_) => true,
+    }
+}
+
+/// Keeps a console program started from the window app from flashing a console window.
+fn no_window(_command: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        _command.creation_flags(CREATE_NO_WINDOW);
     }
 }
 
@@ -172,6 +191,21 @@ pub fn register_file_type() -> Result<String, String> {
     {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let exe = exe.to_string_lossy().into_owned();
+        // Called at every start: nothing is written while `.jw` already opens this program.
+        let mut query = std::process::Command::new("reg");
+        no_window(&mut query);
+        let open = format!("\"{exe}\" \"%1\"");
+        if query
+            .args(["query", r"HKCU\Software\Classes\JustWrite.Project\shell\open\command", "/ve"])
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&open))
+        {
+            return Ok("Already registered".into());
+        }
+        // A build in the source tree (run.bat) would leave `.jw` pointing at it for good.
+        if exe.to_ascii_lowercase().contains(r"\target\") {
+            return Err("A development build does not register .jw files".into());
+        }
         let entries: [(&str, &str); 4] = [
             (r"HKCU\Software\Classes\.jw", "JustWrite.Project"),
             (r"HKCU\Software\Classes\JustWrite.Project", "JustWrite project"),
@@ -179,7 +213,9 @@ pub fn register_file_type() -> Result<String, String> {
             (r"HKCU\Software\Classes\JustWrite.Project\shell\open\command", &format!("\"{exe}\" \"%1\"")),
         ];
         for (key, value) in entries {
-            let status = std::process::Command::new("reg")
+            let mut command = std::process::Command::new("reg");
+            no_window(&mut command);
+            let status = command
                 .args(["add", key, "/ve", "/d", value, "/f"])
                 .output()
                 .map_err(|e| e.to_string())?;

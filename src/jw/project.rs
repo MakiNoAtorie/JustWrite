@@ -72,6 +72,7 @@ impl Project {
     }
 
     pub fn open(data: &Path, jw: &Path, force: bool) -> Result<Opened, OpenError> {
+        workdir::clean_unused(data);
         let lock = match Lock::acquire(jw, force, time::now()).map_err(|e| OpenError::Invalid(e.to_string()))? {
             Acquired::Held(lock) => lock,
             Acquired::Conflict(c) => return Err(OpenError::Locked(c)),
@@ -83,7 +84,14 @@ impl Project {
                 return Err(OpenError::Invalid(e));
             }
         };
-        let book = opened.work.read(BOOK).map(|b| BookDetails::parse(&b)).unwrap_or_default();
+        let book = match opened.work.read(BOOK) {
+            Ok(bytes) => BookDetails::parse(&bytes).unwrap_or_else(|| {
+                // A damaged file is kept beside the empty one that replaces it on the next save.
+                let _ = opened.work.write_once(&format!("book-damaged-{}.json", time::now()), &bytes);
+                BookDetails::default()
+            }),
+            Err(_) => BookDetails::default(),
+        };
         let baseline_words = opened.manifest.tree.manuscript_words();
         Ok(Opened {
             project: Project {
@@ -170,17 +178,22 @@ impl Project {
     /// the text.
     pub fn delete(&mut self, id: &str) -> Result<Node, String> {
         let (section, path) = self.manifest.tree.locate(id).ok_or("No such item")?;
+        let before = self.manifest.tree.clone();
         let node = self.manifest.tree.remove(section, &path).ok_or("No such item")?;
+        if let Err(e) = self.save_manifest() {
+            self.manifest.tree = before;
+            return Err(io_message(e));
+        }
         fn files(node: &Node, out: &mut Vec<String>) {
             out.extend(node.file());
             node.children().iter().for_each(|c| files(c, out));
         }
         let mut doomed = Vec::new();
         files(&node, &mut doomed);
+        // The files go last: one a failure leaves behind is unused, not lost.
         for file in doomed {
-            self.work.remove(&file).map_err(io_message)?;
+            let _ = self.work.remove(&file);
         }
-        self.save_manifest().map_err(io_message)?;
         Ok(node)
     }
     /// Re-reads every chapter and page to refresh the word counts.
@@ -299,6 +312,11 @@ impl Project {
         }
         if let Some(old) = self.lock.take() {
             old.release();
+        }
+        // Unsaved changes of the original went into the copy; left here, the next open of the
+        // original would recover them into it.
+        if self.work.is_dirty() {
+            let _ = fs::remove_dir_all(self.work.root());
         }
         self.work = work;
         self.manifest = manifest;
@@ -438,12 +456,15 @@ mod tests {
         let id = p.manifest.tree.manuscript[0].id().to_owned();
         p.write_text(&id, "shared start").unwrap();
         p.pack(false).unwrap();
+        // Typed but not saved: it goes into the copy only.
+        p.write_text(&id, "unsaved").unwrap();
         let old_id = p.manifest.id.clone();
         p.save_as(&copy).unwrap();
         assert_ne!(p.manifest.id, old_id);
         p.write_text(&id, "only in the copy").unwrap();
         p.close().unwrap();
         let original = Project::open(data.path(), &jw, false).ok().unwrap();
+        assert!(original.recovered.is_none());
         assert_eq!(original.project.read_text(&id).unwrap(), "shared start");
         let copied = Project::open(data.path(), &copy, false).ok().unwrap();
         assert_eq!(copied.project.read_text(&id).unwrap(), "only in the copy");

@@ -109,7 +109,8 @@ pub struct EditorView {
     pub tiles: Vec<Tile>,
     pub rect: Option<Rect>,
     cache: VecDeque<Tile>,
-    desired_x: Option<i32>,
+    /// The column Up and Down aim at, and where the caret was left by the last of them.
+    desired_x: Option<(i32, usize)>,
     palette: render::theme::Palette,
     history: Vec<usize>,
     /// Sorted char ranges to tint, e.g. every match of the find bar.
@@ -125,6 +126,8 @@ pub struct EditorView {
     pub lock_scenes: bool,
     /// Scroll so the caret shows at the next layout.
     pub reveal: bool,
+    /// Typewriter scrolling: how far the rows are moved down so the caret sits mid-window.
+    shift: f32,
 }
 fn blend(a: u32, b: u32, t: f32) -> u32 {
     let channel = |s: u32| {
@@ -203,6 +206,19 @@ impl EditorView {
         }
         let line_height = settings.font_size * settings.line_height;
         let gap = settings.font_size * settings.paragraph_gap;
+        if settings.typewriter {
+            // Start the layout about half a window above the caret, then move the rows by what is left.
+            (self.top, self.shift) = (self.caret_row(doc, blocks, settings, fonts), 0.);
+            self.history.clear();
+            let above = ((rect.height as f32 * 0.5) / (line_height + gap * 0.3)).floor() as i32;
+            self.scroll_by(doc, blocks, settings, fonts, -above);
+            self.layout_pass(doc, blocks, settings, fonts, rect);
+            if let Some((_, y)) = self.caret_at(doc.cursor) {
+                self.shift = rect.height as f32 * 0.5 - y;
+                self.layout_pass(doc, blocks, settings, fonts, rect);
+            }
+            return;
+        }
         let visible = |view: &Self| {
             let found = view.caret_at(doc.cursor);
             match found {
@@ -227,17 +243,21 @@ impl EditorView {
         }
         (self.top, self.history) = (top, history);
         // A jump: show the caret's row with some of what comes before it.
-        let line = doc.text.char_to_line(doc.cursor.min(doc.text.len_chars()));
-        let line_start = doc.text.line_to_char(line);
-        self.top = if doc.cursor - line_start > FAR {
-            doc.cursor.saturating_sub(160)
-        } else {
-            self.rows_between(doc, blocks, settings, fonts, line_start, doc.cursor + 1).last().copied().unwrap_or(line_start)
-        };
+        self.top = self.caret_row(doc, blocks, settings, fonts);
         self.history.clear();
         let above = ((rect.height as f32 * 0.45) / (line_height + gap * 0.3)).floor() as i32;
         self.scroll_by(doc, blocks, settings, fonts, -above);
         self.layout_pass(doc, blocks, settings, fonts, rect);
+    }
+    /// Where the row holding the caret starts.
+    fn caret_row(&mut self, doc: &Document, blocks: &BlockIndex, settings: &Settings, fonts: &mut FontSystem) -> usize {
+        let line = doc.text.char_to_line(doc.cursor.min(doc.text.len_chars()));
+        let line_start = doc.text.line_to_char(line);
+        if doc.cursor - line_start > FAR {
+            doc.cursor.saturating_sub(160)
+        } else {
+            self.rows_between(doc, blocks, settings, fonts, line_start, doc.cursor + 1).last().copied().unwrap_or(line_start)
+        }
     }
     fn layout_pass(
         &mut self,
@@ -254,7 +274,9 @@ impl EditorView {
         let mut y = 0.0;
         let line_height = settings.font_size * settings.line_height;
         let gap = settings.font_size * settings.paragraph_gap;
-        while y < rect.height as f32 + settings.font_size * 2.0 {
+        let shift = if settings.typewriter { self.shift } else { 0. };
+        // Rows moved up by typewriter scrolling leave room below for more.
+        while y + shift.min(0.) < rect.height as f32 + settings.font_size * 2.0 {
             let mut tile = self.tile_at(doc, blocks, settings, fonts, start, rect.width as f32);
             tile.y = y;
             if tile.cut {
@@ -281,13 +303,8 @@ impl EditorView {
         while self.cache.len() > 128 {
             self.cache.pop_front();
         }
-        if settings.typewriter {
-            if let Some((_, y)) = self.caret_at(doc.cursor) {
-                let shift = rect.height as f32 * 0.5 - y;
-                for tile in &mut self.tiles {
-                    tile.y += shift;
-                }
-            }
+        for tile in &mut self.tiles {
+            tile.y += shift;
         }
     }
     /// The tile for the chunk of text at `start`, taken from the cache or shaped. Its `y` and
@@ -608,13 +625,18 @@ impl EditorView {
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
         let rect = self.rect?;
         let local_y = y - rect.y as f32;
-        let tile = self
-            .tiles
-            .iter()
-            .find(|tile| local_y < tile.y + tile.height)
-            .or_else(|| self.tiles.last())?;
+        let Some(tile) = self.tiles.iter().find(|tile| local_y < tile.y + tile.height) else {
+            // Below the text: the empty row after a closing newline, or the last row.
+            let tile = self.tiles.last()?;
+            let end = tile.start + tile.preview.end;
+            if tile.tail_caret(end).is_some() && local_y >= tile.y + tile.tail {
+                return Some(end);
+            }
+            return tile.buffer.hit(x - rect.x as f32 - tile.inset, local_y - tile.y).map(|cursor| tile.source_cursor(cursor));
+        };
+        // In the gap above a paragraph, its first row, at the same column.
         tile.buffer
-            .hit(x - rect.x as f32 - tile.inset, local_y - tile.y)
+            .hit(x - rect.x as f32 - tile.inset, (local_y - tile.y).max(0.))
             .map(|cursor| tile.source_cursor(cursor))
     }
     pub fn motion(
@@ -634,15 +656,20 @@ impl EditorView {
             let position = self.caret_at(doc.cursor);
             if let Some((x, y)) = position {
                 let step = settings.font_size * settings.line_height;
-                let target_y = y + if down { step * 1.5 } else { -step * 0.5 };
-                self.desired_x = Some(self.desired_x.unwrap_or(x as i32));
-                if target_y >= 0. && target_y < rect.height as f32 {
-                    if let Some(source) = self.hit(
-                        rect.x as f32 + self.desired_x.unwrap() as f32,
-                        rect.y as f32 + target_y,
-                    ) {
+                // The column is kept only while Up and Down follow each other.
+                let column = match self.desired_x {
+                    Some((column, at)) if at == doc.cursor => column,
+                    _ => x as i32,
+                };
+                // Aim at the middle of the row above or below, wherever paragraph gaps put it.
+                let rows = self.screen_rows();
+                let here = rows.iter().rposition(|row| row.1 <= y + 0.5);
+                let next = here.and_then(|i| if down { rows.get(i + 1) } else { i.checked_sub(1).and_then(|i| rows.get(i)) });
+                if let Some(&(_, top)) = next.filter(|row| row.1 + step * 0.5 < rect.height as f32) {
+                    if let Some(source) = self.hit(rect.x as f32 + column as f32, rect.y as f32 + top + step * 0.5) {
                         doc.select(source, extend);
                     }
+                    self.desired_x = Some((column, doc.cursor));
                     return;
                 }
             }
@@ -667,6 +694,7 @@ impl EditorView {
     }
     /// Scrolls down by rows of text, or back up through the positions scrolled down from.
     pub fn scroll(&mut self, doc: &Document, rows: i32) {
+        self.shift = 0.;
         if rows > 0 {
             for (start, _) in self.screen_rows().into_iter().skip(1).take(rows as usize) {
                 self.history.push(self.top);
@@ -686,6 +714,7 @@ impl EditorView {
     /// Scrolls by rows of text in either direction. Going up where no earlier position is
     /// remembered (after a jump), the paragraphs above are laid out to find where their rows start.
     pub fn scroll_by(&mut self, doc: &Document, blocks: &BlockIndex, settings: &Settings, fonts: &mut FontSystem, rows: i32) {
+        self.shift = 0.;
         if rows >= 0 || !self.history.is_empty() {
             return self.scroll(doc, rows);
         }

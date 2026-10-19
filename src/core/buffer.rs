@@ -111,10 +111,12 @@ impl Document {
     fn name_pair_line(&self, l: usize) -> bool {
         locked_line(&self.text, l)
     }
-    /// Whether `range` changes part of a name line or of its break. Covering the whole line is fine.
-    fn touches_scene_name(&self, range: &Range<usize>) -> bool {
+    /// Whether replacing `range` with `inserted` changes part of a name line or of its break.
+    /// Covering the whole line is fine.
+    fn touches_scene_name(&self, range: &Range<usize>, inserted: &Rope) -> bool {
         let len = self.text.len_chars();
         let end = range.end.min(len);
+        let newline_first = inserted.chars().next().is_some_and(|c| c == '\n' || c == '\r');
         let check = |pos: usize| {
             let l = self.text.char_to_line(pos.min(len));
             if !self.name_pair_line(l) {
@@ -122,11 +124,31 @@ impl Document {
             }
             let last = l + 1 >= self.text.len_lines();
             let (s, e) = (self.text.line_to_char(l), if last { len } else { self.text.line_to_char(l + 1) });
+            // A new line after a locked last line, which has no line break to type after.
+            if range.start == end && last && range.start == len && newline_first {
+                return false;
+            }
+            // `#` or `##` alone is a break, but also how `#1 rule` starts: text typed at its end
+            // is let through, unless a name hangs on it.
+            let content: String = self.text.line(l).chars().take(4).collect();
+            let content = content.trim_end_matches(['\r', '\n']);
+            let named = l + 1 < self.text.len_lines() && self.name_pair_line(l + 1);
+            if range.start == end && matches!(content, "#" | "##") && range.start == s + content.len() && !named && !inserted.chars().any(|c| c == '\n' || c == '\r') {
+                return false;
+            }
             let overlaps = if range.start == end { s <= range.start && (range.start < e || last) } else { range.start < e && end > s };
             let covered = range.start < end && range.start <= s && end >= e;
             overlaps && !covered
         };
-        check(range.start) || (end > range.start && check(end))
+        if check(range.start) || (end > range.start && check(end)) {
+            return true;
+        }
+        // Taking the line break before a locked line joins the text left before it to that line,
+        // unless whole lines go and what comes in ends with its own line break.
+        let l = self.text.char_to_line(end);
+        let whole_lines = self.text.line_to_char(self.text.char_to_line(range.start)) == range.start
+            && inserted.chars().last().is_none_or(|c| c == '\n');
+        end > range.start && l > 0 && self.text.line_to_char(l) == end && self.name_pair_line(l) && !whole_lines
     }
     /// Whether typing `inserted` over `range` turns its line into a scene name (`## x ##`).
     fn creates_scene_name(&self, range: &Range<usize>, inserted: &Rope) -> bool {
@@ -141,10 +163,11 @@ impl Document {
         let tail: String = self.text.slice(end..self.text.line_to_char((self.text.char_to_line(end) + 1).min(self.text.len_lines())).max(end)).into();
         let tail = tail.split(['\r', '\n']).next().unwrap_or("");
         let merged = format!("{prefix}{text}{tail}");
-        super::prose::scene_name(&merged).is_some() || super::prose::is_hash_break(&merged)
+        // A first `#` or two may go on to be prose; see `touches_scene_name`.
+        super::prose::scene_name(&merged).is_some() || (super::prose::is_hash_break(&merged) && !matches!(merged.trim(), "#" | "##"))
     }
     pub fn replace_rope(&mut self, range: Range<usize>, inserted: Rope) {
-        if self.protect_names && (self.touches_scene_name(&range) || self.creates_scene_name(&range, &inserted)) {
+        if self.protect_names && (self.touches_scene_name(&range, &inserted) || self.creates_scene_name(&range, &inserted)) {
             self.name_blocked = true;
             return;
         }
@@ -174,6 +197,8 @@ impl Document {
         self.states.insert(self.revision, self.state);
     }
     pub fn insert(&mut self, text: &str) {
+        // A paste is its own undo step: typing after it starts a new one.
+        self.typing = false;
         self.replace(self.selection(), text);
     }
     fn apply(&mut self, start: usize, count: usize, replacement: &Rope, caret: (usize, usize)) {
@@ -247,25 +272,13 @@ impl Document {
         }
         if range.is_empty() {
             if backwards {
-                range.start = range.start.saturating_sub(1);
-                if range.start > 0
-                    && self.text.char(range.start) == '\n'
-                    && self.text.char(range.start - 1) == '\r'
-                {
-                    range.start -= 1;
-                }
+                range.start = self.grapheme_step(range.start, false);
             } else {
-                range.end = (range.end + 1).min(self.text.len_chars());
-                if range.end < self.text.len_chars()
-                    && self.text.char(range.start) == '\r'
-                    && self.text.char(range.end) == '\n'
-                {
-                    range.end += 1;
-                }
+                range.end = self.grapheme_step(range.end, true);
             }
         }
         if !range.is_empty() {
-            let single_back = backwards && range.len() == 1 && self.selection().is_empty();
+            let single_back = backwards && self.selection().is_empty();
             let fresh = self.last_edit.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(1500));
             let adjacent = self.undo.last().is_some_and(|e| e.inserted.len_chars() == 0 && e.start == range.end);
             let before = self.revision;
@@ -296,33 +309,51 @@ impl Document {
             self.cursor
         };
         if range.is_empty() || extend {
-            if right {
-                pos = (pos + 1).min(self.text.len_chars());
-                if pos < self.text.len_chars()
-                    && pos > 0
-                    && self.text.char(pos - 1) == '\r'
-                    && self.text.char(pos) == '\n'
-                {
+            let len = self.text.len_chars();
+            if right && word {
+                // Over the spaces, then to the end of the word.
+                while pos < len && self.text.char(pos).is_whitespace() {
                     pos += 1;
                 }
-                if word {
-                    while pos < self.text.len_chars() && !self.text.char(pos).is_whitespace() {
-                        pos += 1;
-                    }
+                while pos < len && !self.text.char(pos).is_whitespace() {
+                    pos += 1;
                 }
-            } else {
-                pos = pos.saturating_sub(1);
-                if pos > 0 && self.text.char(pos) == '\n' && self.text.char(pos - 1) == '\r' {
+            } else if right {
+                pos = self.grapheme_step(pos, true);
+            } else if word {
+                while pos > 0 && self.text.char(pos - 1).is_whitespace() {
                     pos -= 1;
                 }
-                if word {
-                    while pos > 0 && !self.text.char(pos - 1).is_whitespace() {
-                        pos -= 1;
-                    }
+                while pos > 0 && !self.text.char(pos - 1).is_whitespace() {
+                    pos -= 1;
                 }
+            } else {
+                pos = self.grapheme_step(pos, false);
             }
         }
         self.select(pos, extend);
+    }
+    /// The edge of the user-perceived character after (`right`) or before `pos`: an accent with
+    /// its letter, an emoji sequence, a flag and `\r\n` each count as one.
+    fn grapheme_step(&self, pos: usize, right: bool) -> usize {
+        use unicode_segmentation::UnicodeSegmentation;
+        let len = self.text.len_chars();
+        let pos = pos.min(len);
+        // ponytail: looks 64 characters each way; a longer cluster or run of flags may split.
+        let from = pos.saturating_sub(64);
+        let window: String = self.text.slice(from..(pos + 64).min(len)).into();
+        let mut edge = from;
+        for cluster in window.graphemes(true) {
+            let next = edge + cluster.chars().count();
+            if right && next > pos {
+                return next;
+            }
+            if !right && next >= pos {
+                return edge;
+            }
+            edge = next;
+        }
+        if right { len } else { edge }
     }
     /// A new paragraph. Paragraphs are lines, so nothing is carried over.
     pub fn enter(&mut self) {
@@ -335,8 +366,8 @@ impl Document {
         let mut delete_before = 0;
         if let (Some((options, language)), true) = (typography, text.chars().count() == 1) {
             let line_start = self.text.line_to_char(self.text.char_to_line(self.selection().start));
-            let from = self.selection().start.saturating_sub(64).max(line_start);
-            let before: String = self.text.slice(from..self.selection().start).into();
+            // The whole line: the raya and the quote nesting look back to its start.
+            let before: String = self.text.slice(line_start..self.selection().start).into();
             if let Some(replacement) = on_type(&before, text.chars().next().unwrap(), language, options) {
                 delete_before = replacement.delete_before.min(before.chars().count());
                 text = replacement.insert;
@@ -392,7 +423,10 @@ impl Document {
                 (true, false) => format!("{le}{mark}"),
             };
             let back = post.chars().count();
-            (format!("{head}{le}{le}{post}"), back)
+            // At the end of a line that is not the last, the line break after it gives the blank line.
+            let last = line + 1 >= self.text.len_lines();
+            let tail = if post.is_empty() && !last { le.to_owned() } else { format!("{le}{le}{post}") };
+            (format!("{head}{tail}"), back)
         };
         let caret = start + insert.chars().count() - back;
         self.replace(start..end, &insert);
@@ -415,7 +449,7 @@ impl Document {
             let own = text(found);
             if super::prose::opens_quote(&own) {
                 let content = super::prose::quote_text(&own, true, true);
-                let start = self.text.line_to_char(found) + own[..own.find(content).unwrap_or(0)].chars().count();
+                let start = self.text.line_to_char(found) + own[..content.as_ptr() as usize - own.as_ptr() as usize].chars().count();
                 let end = start + content.chars().count();
                 self.select(start, false);
                 self.select(end, true);
@@ -448,7 +482,9 @@ impl Document {
         let m = mark.chars().count();
         let mut range = self.selection();
         if range.is_empty() {
-            let word = |c: char| c.is_alphanumeric() || c == '\'' || c == '’';
+            // A combining mark or joiner belongs to the letter before it.
+            let joins = |c: char| unicode_segmentation::UnicodeSegmentation::graphemes(format!("a{c}").as_str(), true).count() == 1;
+            let word = |c: char| c.is_alphanumeric() || c == '\'' || c == '’' || joins(c);
             let (mut a, mut b) = (range.start, range.start);
             while a > 0 && word(self.text.char(a - 1)) {
                 a -= 1;
@@ -457,15 +493,17 @@ impl Document {
                 b += 1;
             }
             if a == b {
+                let revision = self.revision;
                 self.insert(&format!("{mark}{mark}"));
-                self.select(range.start + m, false);
-                if let Some(edit) = self.undo.last_mut() {
-                    edit.after = (self.cursor, self.anchor);
+                if self.revision != revision {
+                    self.select(range.start + m, false);
+                    if let Some(edit) = self.undo.last_mut() {
+                        edit.after = (self.cursor, self.anchor);
+                    }
                 }
                 return;
             }
             range = a..b;
-            (self.anchor, self.cursor) = (a, b);
         }
         let (a, b) = (range.start, range.end);
         // Marks go in as two edits; a locked line would take only one of them.
@@ -473,6 +511,8 @@ impl Document {
             self.name_blocked = true;
             return;
         }
+        let (selection, revision) = ((self.anchor, self.cursor), self.revision);
+        (self.anchor, self.cursor) = (a, b);
         let run =|from: usize, forward: bool, text: &Rope| -> usize {
             let mut n = 0;
             while n < 3
@@ -500,6 +540,11 @@ impl Document {
             self.surround(mark, mark);
             self.anchor = a + m;
             self.cursor = b + m;
+        }
+        if self.revision == revision {
+            // Refused: the caret stays and an earlier undo step keeps its caret.
+            (self.anchor, self.cursor) = selection;
+            return;
         }
         if let Some(edit) = self.undo.last_mut() {
             edit.after = (self.cursor, self.anchor);
@@ -639,17 +684,87 @@ mod tests {
         lone.select(4, false);
         lone.delete(false);
         assert_eq!(lone.text.to_string(), "a\n## Two ##\nb");
+        // `#1 rule` can be typed left to right.
+        let mut rule = Document::new(Rope::from_str("a\n"));
+        rule.select(2, false);
+        typed(&mut rule, "#1 rule");
+        assert_eq!(rule.text.to_string(), "a\n#1 rule");
         // Typing a separator or a name by hand is refused.
         let mut plain = Document::new(Rope::new());
         for c in "###".chars() {
             plain.type_text(&c.to_string(), None);
         }
-        assert_eq!(plain.text.to_string(), "");
+        // `#` and `##` may still become prose; the third `#` would make a break and is refused.
+        assert_eq!(plain.text.to_string(), "##");
+        assert!(plain.name_blocked);
         // Unprotected, the name edits like text.
         doc.protect_names = false;
         doc.select(doc.text.to_string().find("storm").unwrap() + 5, false);
         doc.type_text("y", None);
         assert!(doc.text.to_string().contains("## The stormy ##"));
+    }
+    #[test]
+    fn the_line_break_before_a_locked_line_cannot_merge_text_into_it() {
+        for text in ["a\n## Lone ##\nb", "text\n###newscene###"] {
+            let mut doc = Document::new(Rope::from_str(text));
+            doc.select(text.find('\n').unwrap(), false);
+            doc.delete(false);
+            assert_eq!(doc.text.to_string(), text, "forward Delete");
+            // A selection ending at the start of the locked line.
+            (doc.anchor, doc.cursor) = (0, text.find('\n').unwrap() + 1);
+            doc.insert("x");
+            assert_eq!(doc.text.to_string(), text, "replaced selection");
+            assert!(doc.name_blocked);
+        }
+        // Whole lines before it still go.
+        let mut doc = Document::new(Rope::from_str("a\nfoo\n## L ##"));
+        (doc.anchor, doc.cursor) = (2, 6);
+        doc.delete(false);
+        assert_eq!(doc.text.to_string(), "a\n## L ##");
+        // A locked last line with no line break: Enter makes a line to type on.
+        doc.select(doc.text.len_chars(), false);
+        doc.type_text("x", None);
+        assert_eq!(doc.text.to_string(), "a\n## L ##");
+        doc.enter();
+        doc.type_text("x", None);
+        assert_eq!(doc.text.to_string(), "a\n## L ##\nx");
+    }
+    #[test]
+    fn words_skip_runs_of_spaces_and_a_scene_break_leaves_one_blank_line() {
+        let mut doc = Document::new(Rope::from_str("ab   cd"));
+        doc.select(2, false);
+        doc.horizontal(true, false, true);
+        assert_eq!(doc.cursor, 7);
+        doc.select(5, false);
+        doc.horizontal(false, false, true);
+        assert_eq!(doc.cursor, 0);
+        let mut doc = Document::new(Rope::from_str("end\nnext"));
+        doc.select(3, false);
+        doc.insert_scene_break();
+        assert_eq!(doc.text.to_string(), "end\n\n###newscene###\n\nnext");
+        assert_eq!(doc.text.char_to_line(doc.cursor), 3);
+    }
+    #[test]
+    fn refused_emphasis_leaves_the_caret_and_the_last_undo_step() {
+        let mut doc = Document::new(Rope::from_str("x\n###\n"));
+        doc.select(1, false);
+        doc.insert("y");
+        let after = doc.undo.last().unwrap().after;
+        doc.select(5, false);
+        doc.toggle_emphasis("*");
+        assert_eq!((doc.cursor, doc.undo.last().unwrap().after), (5, after));
+        assert_eq!(doc.text.to_string(), "xy\n###\n");
+    }
+    #[test]
+    fn dialogue_rules_see_the_whole_line() {
+        let options = Typography::default();
+        let mut es = Document::new(Rope::new());
+        let line = format!("-\"Hola\" {} -dijo", "palabra ".repeat(12));
+        for c in line.chars() {
+            es.type_text(&c.to_string(), Some((&options, Language::Spanish)));
+        }
+        assert!(es.text.to_string().starts_with("—«Hola»"));
+        assert!(es.text.to_string().ends_with(" —dijo"), "{}", es.text);
     }
     #[test]
     fn a_half_typed_break_has_a_ghost() {

@@ -29,22 +29,24 @@ impl SpellState {
     pub fn new(proxy: EventLoopProxy<UserEvent>) -> Self {
         let (worker, requests) = mpsc::channel::<Request>();
         std::thread::spawn(move || {
-            while let Ok(mut request) = requests.recv() {
-                // Only the newest request of a tab matters.
-                let mut pending = vec![];
+            while let Ok(first) = requests.recv() {
+                // Only the newest request of each tab matters; the others are dropped.
+                let mut newest = vec![first];
                 while let Ok(next) = requests.try_recv() {
-                    pending.push(std::mem::replace(&mut request, next));
+                    newest.retain(|r: &Request| r.tab != next.tab);
+                    newest.push(next);
                 }
-                drop(pending);
-                let mut ranges = Vec::new();
-                for (start, text, in_block) in &request.chunks {
-                    for r in spell::misspelled(&request.speller, text, &request.marker, *in_block) {
-                        ranges.push((start + r.start, start + r.end));
+                for request in newest {
+                    let mut ranges = Vec::new();
+                    for (start, text, in_block) in &request.chunks {
+                        for r in spell::misspelled(&request.speller, text, &request.marker, *in_block) {
+                            ranges.push((start + r.start, start + r.end));
+                        }
                     }
+                    ranges.sort_unstable();
+                    ranges.dedup();
+                    let _ = proxy.send_event(UserEvent::Spelling(request.tab, request.signature, ranges));
                 }
-                ranges.sort_unstable();
-                ranges.dedup();
-                let _ = proxy.send_event(UserEvent::Spelling(request.tab, request.signature, ranges));
             }
         });
         Self { speller: None, loading: None, worker, generation: 0 }

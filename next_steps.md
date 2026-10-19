@@ -1,7 +1,13 @@
 # Next steps
 
-State after the UX and polish pass of 2026-10-09 (Windows development machine, release build). All 161
-unit tests pass; `performance-check` passes; `large-file-check` passes 204 of 204 measurements.
+**2026-10-18.** The October bug report (`october-bug-report.md`) was worked through: most code
+findings are fixed, and README, FORMAT, SPEC and the iOS plan were brought in line with the code.
+The source holds 226 `#[test]` functions. Since 2026-10-09 the app also gained cloud saving, the
+iOS shell (`docs/iOSPortplan.md`) and the History tab in the side panel; this file does not cover
+them.
+
+State after the UX and polish pass of 2026-10-09 (Windows development machine, release build). The
+unit tests passed; `performance-check` passes; `large-file-check` passes 204 of 204 measurements.
 
 ## Needs a person at the real window
 
@@ -258,7 +264,7 @@ Goal: JustWrite must not chug on huge manuscripts (50k to 1M words).
 * Each project is copied to a temp folder first, so `bench_data/*.jw` are never modified or locked.
 * Output is CSV, meant to be read by an LLM, so it is terse: a header `result,name,ms,limit`, a `# file words=N chapters=N` line per project, then one row per measurement such as `P,open project (unpack),410.37,2000` (`P` = ms below limit, `F` = at or over). Last line is a `# ... measurements=N over_limit=N problems=N PASS|FAIL` summary. `--quiet` prints only `F` rows (name prefixed with the file) and the summary. The same rows go to `bench_data/large-file-results.json` (git-ignored). 22 measurements per file.
 * Measured: read manifest, open (unpack), read every chapter, recount words (also checks the total against the manifest, so it catches Rust and Python word counts disagreeing), load comments, comments through 200 edits, search (common word and no match, across all chapters), hash manuscript, first snapshot, incremental snapshot, save after one-chapter edit, export (Markdown, plain, DOCX, EPUB), load the largest chapter into the editor, keystroke latency at chapter start, middle and end (1100x760) and at the middle at 2560x1440, scroll step.
-* Not measured: PDF export (typst, very slow on 1M words; add it on its own if wanted), the whole manuscript as one document, spell check, opening the window.
+* Not measured here: PDF export (typst, very slow on 1M words; add it on its own if wanted) and opening the window. The whole manuscript as one document and spell check are measured in step 4.
 * Limits are constants at the top of the file, one set for all sizes, sized for the 1M-word book (open 2 s, read all 1 s, search 250 ms, Markdown/plain export 3 s, DOCX/EPUB 10 s, keystroke 5 ms, scroll 16.7 ms). They are first estimates: expect to retune them after step 3.
 * Smoke test only: ran on a generated 5k-word file in the scratchpad, 22 of 22 within limits, word counts matched. The "keystroke at middle, 2560x1440" row was 4.82 ms against the 5 ms limit; the earlier UX session saw this cloud container run 2560x1440 cases slower than the dev machine, so a failure there on step 3 may be the container, not the code. Re-checked after the CSV change: the same row read 4.6, 6.3, 6.9, 7.7 and 9.6 ms across runs on the 5k file, so it is noisy here regardless of size. Consider giving that row its own limit (the old gate uses 12 ms for its 4K stress case) once step 3 gives real numbers.
 
@@ -302,7 +308,7 @@ Findings:
 
 Question it answers: does it feel smooth to *write* in a huge manuscript, not just load and look around?
 
-* Code: `src/bin/large_file_check/session.rs`, run from `large-file-check` (`--session-only` for just these rows, `--skip-session` to leave them out). 22 rows for the single chapter (run once, on the smallest project) and 22 for the mega scenario (run on every project), plus one spelling-dictionary load row.
+* Code: `src/bin/large_file_check/session.rs`, run from `large-file-check` (`--session-only` for just these rows, `--skip-session` to leave them out). 23 rows for the single chapter (run once, on the smallest project) and 23 for the mega scenario (run on every project), plus one spelling-dictionary load row.
 * "chapter" scenario: the largest chapter (about 4.5k words). "mega" scenario: the whole manuscript held as ONE chapter (50k to 1M words, 1812 comment marks at 1M). Mega is a stress case beyond the app's real flow (chapters are separate tabs), but it answers "what if someone imports a whole book as one chapter".
 * Each action is timed as the interface thread does it in the app: the edit, moving the comment marks through it (`follow_edits`), cloning the rope for the indexer (`scan`), layout, paint, copy to the window buffer. Re-index, autosave, replace-all and spell check run on workers in the app, so they are timed separately and labelled "(background)".
 * Script: 3000 real keystrokes through `type_text` with auto-typography (smart quotes, `--`, `...`) and Enter; 20 undos and 20 redos; 60 word moves; 20 italic toggles; 20 `$$` note toggles (selection and line); 10 paragraph deletes; a 5000-word paste, deleting it, undoing that (x3); autosave work; replace all ("the" to "THE"); spell check of 5 screens; find. Correctness checks (typing changed the text, redo restores undo, big paste/delete/undo restore the length, replace-all keeps the length) all passed, 0 problems.

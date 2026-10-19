@@ -81,10 +81,12 @@ pub struct Replacement {
     pub insert: String,
 }
 
-fn opens(previous: Option<char>) -> bool {
-    match previous {
+/// Whether a quote typed after `before` opens. Asterisks and dashes take the side of what is
+/// before them: `*"Hola"*` opens, `"I was--"` closes, ` —"Yes"` opens.
+fn opens(before: &str) -> bool {
+    match before.trim_end_matches(['*', '—', '–', '-']).chars().next_back() {
         None => true,
-        Some(c) => c.is_whitespace() || "([{<—–-«“‘/\u{a0}".contains(c),
+        Some(c) => c.is_whitespace() || "([{<«“‘/\u{a0}".contains(c),
     }
 }
 
@@ -95,7 +97,7 @@ pub fn on_type(before: &str, typed: char, language: Language, options: &Typograp
     let quotes = language.quotes();
     match typed {
         '"' if options.smart_quotes => {
-            let opening = opens(previous);
+            let opening = opens(before);
             let count = |c: char| before.chars().filter(|x| *x == c).count() as isize;
             let ch = match language {
                 Language::English => if opening { quotes.open } else { quotes.close },
@@ -114,15 +116,20 @@ pub fn on_type(before: &str, typed: char, language: Language, options: &Typograp
             Some(Replacement { delete_before: 0, insert: ch.to_string() })
         }
         '\'' if options.smart_quotes => {
-            let ch = if previous.is_some_and(char::is_alphanumeric) || !opens(previous) {
+            let ch = if previous.is_some_and(char::is_alphanumeric) || !opens(before) {
                 '’'
             } else {
                 '‘'
             };
             Some(Replacement { delete_before: 0, insert: ch.to_string() })
         }
+        // `'90s`: the quote typed before a digit was an apostrophe.
+        '0'..='9' if options.smart_quotes && previous == Some('‘') => {
+            Some(Replacement { delete_before: 1, insert: format!("’{typed}") })
+        }
         '-' => {
-            if options.em_dash && previous == Some('-') {
+            let in_url = before.rsplit(char::is_whitespace).next().is_some_and(|w| w.contains("://") || w.starts_with("www."));
+            if options.em_dash && previous == Some('-') && !in_url {
                 return Some(Replacement { delete_before: 1, insert: "—".into() });
             }
             if language == Language::Spanish && options.dialogue_dash {
@@ -201,6 +208,16 @@ mod tests {
         assert_eq!(type_all("-Hola", Language::Spanish, &plain), "-Hola");
         // The raya is Spanish only.
         assert_eq!(type_all("-Hello", Language::English, &o), "-Hello");
+    }
+    #[test]
+    fn quotes_after_asterisks_dashes_and_digits() {
+        let o = Typography::default();
+        let t = |s: &str| type_all(s, Language::English, &o);
+        assert_eq!(t("*\"Hola\"*"), "*“Hola”*");
+        assert_eq!(t("\"I was--\""), "“I was—”");
+        assert_eq!(t("Yes --\"no\""), "Yes —“no”");
+        assert_eq!(t("the '90s"), "the ’90s");
+        assert_eq!(t("see http://a.b/x--y"), "see http://a.b/x--y");
     }
     #[test]
     fn languages_round_trip_through_codes() {

@@ -5,7 +5,7 @@
 //! same layout, so the preview shows exactly what the PDF will contain.
 
 use super::{
-    model::{Block, Chapter, Doc, Inline, Run, heading_lines, part_heading},
+    model::{Block, Chapter, Doc, Inline, Run, cap_paragraph, heading_lines, part_heading},
     preset::{self, Align, Caps, Italics, PageNumbers, Preset, RunningHead},
 };
 use crate::{core::typography::Language, fonts};
@@ -35,7 +35,9 @@ fn font_store() -> Arc<FontStore> {
                     (font, info)
                 }));
             }
-            store.extend(typst_kit::fonts::system());
+            // The last-resort font of macOS has a boxed question mark for every character, and so
+            // would stand in for a character before a font that really has it.
+            store.extend(typst_kit::fonts::system().filter(|(_, info)| !info.family.contains("LastResort")));
             Arc::new(store)
         })
         .clone()
@@ -73,12 +75,14 @@ impl World for Memory {
 
 // ---- markup -------------------------------------------------------------------------------
 
-/// Text as Typst markup that means exactly what it says.
+/// Text as Typst markup that means exactly what it says. `(` and `.` would go on with a call
+/// written just before them (`#emph[Times].Then`, `#h(1em)(He paused.)`), and `1984. ` would start
+/// a numbered list.
 fn esc(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
     for c in text.chars() {
         match c {
-            '\\' | '#' | '$' | '*' | '_' | '`' | '<' | '>' | '@' | '[' | ']' | '~' | '-' | '\'' | '"' | '/' | '=' | '+' => {
+            '\\' | '#' | '$' | '*' | '_' | '`' | '<' | '>' | '@' | '[' | ']' | '~' | '-' | '\'' | '"' | '/' | '=' | '+' | '(' | '.' => {
                 out.push('\\');
                 out.push(c);
             }
@@ -255,7 +259,7 @@ fn chapter_functions(preset: &Preset) -> String {
   [#metadata(none) <after-break>]
 }}
 #let chapter(num, title, toc, first: false) = {{
-  chapter-start()
+  {start}
   [#metadata(toc) <chapter-start>]
   place(top + left, hide(heading(level: 2, outlined: true)[#toc]))
   v({drop:.3}in)
@@ -286,6 +290,8 @@ fn chapter_functions(preset: &Preset) -> String {
 }}
 "##,
         after = 1.6,
+        // Without a new page a chapter follows on after some space.
+        start = if p.chapter_new_page { "chapter-start()" } else { "v(2em)" },
         psize = p.chapter_size * 1.15,
         part_drop = text_height * 0.3,
         part_title = wrap("title"),
@@ -310,7 +316,12 @@ pub fn markup(doc: &Doc, preset: &Preset) -> String {
                 text_height * 0.30,
                 p.font_size,
                 esc(&doc.title.to_uppercase()),
-                if doc.author.is_empty() { String::new() } else { format!("#v(1em)\n{} {}", if spanish { "por" } else { "by" }, esc(&doc.author)) },
+                // The subtitle and the author, as on the DOCX title page.
+                format!(
+                    "{}{}",
+                    if doc.subtitle.is_empty() { String::new() } else { format!("#v(0.5em)\n{} \\\n", esc(&doc.subtitle)) },
+                    if doc.author.is_empty() { String::new() } else { format!("#v(1em)\n{} {}", if spanish { "por" } else { "by" }, esc(&doc.author)) }
+                ),
             ));
         } else {
             let mut lines = format!("#text(size: {}pt, weight: \"bold\")[{}]", p.font_size * 2.2, esc(&doc.title));
@@ -319,6 +330,9 @@ pub fn markup(doc: &Doc, preset: &Preset) -> String {
             }
             if !doc.author.is_empty() {
                 lines.push_str(&format!(" \\\n#v(2em)\n#text(size: {}pt)[{}]", p.font_size * 1.3, esc(&doc.author)));
+            }
+            if !doc.series.is_empty() {
+                lines.push_str(&format!(" \\\n#v(1em)\n#text(size: {}pt)[{}]", p.font_size, esc(&doc.series)));
             }
             if !doc.publisher.is_empty() {
                 lines.push_str(&format!("\n#v(1fr)\n#text(size: {}pt, style: \"italic\")[{}]", p.font_size * 0.9, esc(&doc.publisher)));
@@ -400,14 +414,13 @@ fn chapter_markup(chapter: &Chapter, doc: &Doc, p: &Preset, out: &mut String) {
     if !p.chapter_ornament.is_empty() {
         out.push_str(&format!("#align(center)[#v(-0.6em)#{}#v(0.8em)]\n", lit(&p.chapter_ornament)));
     }
-    let mut first = true;
+    let cap_at = cap_paragraph(chapter, p);
     // A paragraph that follows a block (a dropped initial) would not be indented by itself.
     let mut indent_next = false;
     for (n, block) in chapter.blocks.iter().enumerate() {
         match block {
             Block::SceneBreak => {
                 out.push_str(&format!("#scene-break({})\n", lit(&p.scene_break)));
-                first = false;
                 indent_next = false;
             }
             Block::Paragraph(inlines) => {
@@ -415,14 +428,13 @@ fn chapter_markup(chapter: &Chapter, doc: &Doc, p: &Preset, out: &mut String) {
                     out.push_str(&format!("#h({})", inches(p.indent)));
                 }
                 indent_next = false;
-                if first && p.drop_cap > 0 {
+                if cap_at == Some(n) {
                     out.push_str(&initial_markup(inlines, p));
                     indent_next = p.drop_cap > 1;
                 } else {
                     out.push_str(&inlines_markup(inlines, p));
                 }
                 out.push_str("\n\n");
-                first = false;
             }
             Block::Quote(inlines, quote) => {
                 if quote.first {
@@ -674,10 +686,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_one_line_opener_passes_the_initial_to_the_next_paragraph() {
+        let (mut doc, p) = book(preset::PRINT_BOOK, |p, _| p.drop_cap = 3);
+        let ch = &mut doc.chapters[0];
+        ch.blocks = crate::export::model::parse_text(&format!("The north, 1802.\n{}\n", "word ".repeat(80)), false, &[]);
+        assert_eq!(cap_paragraph(ch, &p), Some(1));
+        ch.blocks.truncate(1);
+        assert_eq!(cap_paragraph(ch, &p), Some(0), "with nothing longer the opener keeps it");
+    }
+    #[test]
+    fn a_missing_character_never_falls_back_to_the_question_mark_font() {
+        assert!(font_store().book().families().all(|(name, _)| !name.contains("LastResort")));
+    }
+    #[test]
     fn escaping_keeps_markup_characters_literal() {
         assert_eq!(esc("a *b* #c $d$ [e] ~ - 'q' \"r\" // /* = + \\ _ ` < > @"), "a \\*b\\* \\#c \\$d\\$ \\[e\\] \\~ \\- \\'q\\' \\\"r\\\" \\/\\/ \\/\\* \\= \\+ \\\\ \\_ \\` \\< \\> \\@");
         assert_eq!(lit("a \"b\" \\ c\n"), "\"a \\\"b\\\" \\\\ c \"");
         assert_eq!(esc("tab\tbecomes a space and\u{1} goes"), "tab becomes a space and goes");
+    }
+
+    /// Text that once broke out of the generated markup: after a dropped or raised initial, after
+    /// emphasis, and a numbered-list look-alike.
+    #[test]
+    fn prose_that_looks_like_markup_compiles() {
+        for drop_cap in [1u8, 3] {
+            let (mut doc, p) = book(preset::PRINT_BOOK, |p, _| p.drop_cap = drop_cap);
+            let text = format!("{}\n(He paused.)\nShe read *Hamlet*(1600) in the *Times*.Then left.\n1984. The year.\n", "word ".repeat(80));
+            doc.chapters[0].blocks = crate::export::model::parse_text(&text, false, &[]);
+            doc.chapters[1].blocks = crate::export::model::parse_text("A.J. walked in.\n(Later.)\n", false, &[]);
+            if let Err(e) = typeset(&doc, &p) {
+                panic!("drop_cap {drop_cap}: {e}\n{}", markup(&doc, &p));
+            }
+        }
+        assert_eq!(esc("*Times*.Then (1600)"), "\\*Times\\*\\.Then \\(1600)");
+    }
+
+    #[test]
+    fn chapters_follow_on_without_a_new_page_when_asked() {
+        let (doc, p) = book(preset::MANUSCRIPT_PDF, |_, _| {});
+        let paged = typeset(&doc, &p).unwrap().pages();
+        let (doc, p) = book(preset::MANUSCRIPT_PDF, |p, _| p.chapter_new_page = false);
+        assert!(typeset(&doc, &p).unwrap().pages() < paged);
     }
 
     #[test]

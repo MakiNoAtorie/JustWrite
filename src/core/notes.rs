@@ -49,6 +49,10 @@ impl Marker {
         if text.chars().any(|c| c.is_alphanumeric() || c.is_whitespace() || c == '\\' || is_token(c) || c.is_control()) {
             return Err("The note marker cannot contain letters, digits, spaces or backslashes".into());
         }
+        // Emphasis, scene names, dashes, quotes, set-off blocks and the ellipsis use these.
+        if text.chars().any(|c| "*#-'\"“”‘’«»<>.".contains(c)) {
+            return Err("The note marker cannot contain * # - ' \" < > or a full stop".into());
+        }
         let mut block = text.to_owned();
         block.push(text.chars().last().unwrap());
         Ok(Self { text: text.to_owned(), block })
@@ -164,6 +168,13 @@ fn push_escaped(segs: &mut Vec<Seg>, line: &str, range: Range<usize>, kind: Kind
         }
     }
     push(segs, start..range.end, kind);
+}
+
+/// A display line's prose, its notes and markers left out: what [`super::prose::set_off_marks`]
+/// judges.
+pub fn line_prose(line: &str, marker: &Marker, in_block: bool) -> String {
+    let scan = scan_line(line, marker, in_block);
+    scan.segs.iter().filter(|s| s.kind == Kind::Prose).map(|s| &line[s.range.clone()]).collect()
 }
 
 /// Splits one display-form line (with or without its line ending) into prose, note text and
@@ -294,6 +305,13 @@ pub fn to_neutral(display: &str, marker: &Marker) -> (String, Remap) {
             let text = &line[seg.range.clone()];
             let count = text.chars().count();
             let replacement = match seg.kind {
+                // A note character pasted or typed as text would become a live note in the file.
+                Kind::Prose | Kind::Note if text.chars().any(is_token) => {
+                    out.extend(text.chars().map(|c| if is_token(c) { char::REPLACEMENT_CHARACTER } else { c }));
+                    dst_chars += count;
+                    src_chars += count;
+                    continue;
+                }
                 Kind::Prose | Kind::Note => None,
                 Kind::Escape => Some(""),
                 Kind::Delim(Delim::Line) => Some("\u{E000}"),
@@ -386,7 +404,7 @@ pub fn change_marker(display: &str, old: &Marker, new: &Marker) -> String {
 }
 
 pub fn has_notes(neutral: &str) -> bool {
-    neutral.chars().any(|c| matches!(c, LINE | OPEN | BLOCK_OPEN))
+    neutral.chars().any(is_token)
 }
 
 /// Neutral text with every note removed and the whitespace they leave behind cleaned up: a line
@@ -486,8 +504,19 @@ pub fn word_count(neutral: &str) -> usize {
     let mut head = true;
     let mut content = false;
     let mut mark: Option<usize> = None;
-    let mut last = ' ';
+    // The line being read closes a set-off block.
+    let mut closes = false;
     for (i, c) in neutral.char_indices() {
+        if i == line_at {
+            let body = neutral[i..].lines().next().unwrap_or("");
+            let opens;
+            (opens, closes) = super::prose::set_off_marks(&strip_line(body, block).0);
+            if opens {
+                // An earlier block that was never closed is prose.
+                head &= mark.take().is_none();
+                mark = head.then_some(count);
+            }
+        }
         let at_lead = lead;
         lead = c == '\n' || (lead && c.is_whitespace());
         if c == '\n' {
@@ -507,12 +536,6 @@ pub fn word_count(neutral: &str) -> usize {
                 mark = None;
                 head = super::prose::scene_name(neutral[line_at..].lines().next().unwrap_or("")).is_some();
             }
-            '>' if i == line_at => {
-                // An earlier block that was never closed is prose.
-                head &= mark.take().is_none();
-                mark = head.then_some(count);
-                in_word = true;
-            }
             '\n' => {
                 line_note = false;
                 inline = false;
@@ -522,11 +545,11 @@ pub fn word_count(neutral: &str) -> usize {
                 in_word = false;
                 alnum = false;
                 match mark {
-                    Some(before) if last == '<' => (count, mark) = (before, None),
+                    Some(before) if closes => (count, mark) = (before, None),
                     None => head &= !content,
                     _ => {}
                 }
-                (content, last) = (false, ' ');
+                content = false;
             }
             _ if line_note => {}
             LINE => {
@@ -556,7 +579,7 @@ pub fn word_count(neutral: &str) -> usize {
             }
             c => {
                 in_word = true;
-                (content, last) = (true, c);
+                content = true;
                 alnum |= c.is_alphanumeric();
             }
         }
@@ -565,7 +588,7 @@ pub fn word_count(neutral: &str) -> usize {
         count += 1;
     }
     match mark {
-        Some(before) if last == '<' => before,
+        Some(before) if closes => before,
         _ => count,
     }
 }
@@ -707,6 +730,11 @@ mod tests {
         assert_eq!(word_count("###newscene###\n## Two ##\n> Quoted here. <\nOne.\n###newscene###\n> A sign. <\n"), 3);
         assert_eq!(word_count("> never closed\nOne.\n> a b <\n"), 5, "an open block is prose, and so is what follows it");
         assert_eq!(word_count("> a b <"), 0);
+        // Judged trimmed and without notes, as the export does.
+        assert_eq!(word_count("  > indented <\nOne."), 1);
+        assert_eq!(word_count("\u{E001}n\u{E002} > a <\nOne."), 1);
+        assert_eq!(word_count("> a \u{E001}n\u{E002} <\nOne."), 1);
+        assert_eq!(word_count("> > x <\nOne."), 1);
     }
 
     #[test]
@@ -744,6 +772,9 @@ mod tests {
         assert!(Marker::new("$$").is_ok() && Marker::new("%%").is_ok() && Marker::new("//").is_ok());
         assert!(Marker::new("$").is_err() && Marker::new("ab").is_err() && Marker::new("$ $").is_err());
         assert!(Marker::new("\\\\").is_err() && Marker::new("$$$$$").is_err());
+        for clash in ["**", "##", "--", "''", "\"\"", ">>", "<<", ".."] {
+            assert!(Marker::new(clash).is_err(), "{clash}");
+        }
         assert_eq!(m().block(), "$$$");
         assert_eq!(Marker::new("//").unwrap().block(), "///");
     }

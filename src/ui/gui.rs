@@ -304,6 +304,7 @@ impl App {
             Command::TogglePanel => self.show_outline,
             Command::ToggleMarkers => self.settings.show_markers,
             Command::RawView => !self.settings.preview,
+            Command::PreviewChapter => self.side_preview.is_some(),
             Command::PreviewView => self.settings.preview,
             Command::HideNotes => self.settings.hide_notes,
             Command::PreviewNotes => self.settings.preview_notes,
@@ -675,7 +676,7 @@ impl App {
             Button(&'static str, Face, Hit),
         }
         let command = |c| Hit::Command(c);
-        let tools = [
+        let mut tools = vec![
             Tool::Button("B", Face::Bold, command(Command::Bold)),
             Tool::Button("I", Face::Italic, command(Command::Italic)),
             Tool::Gap,
@@ -696,6 +697,11 @@ impl App {
             Tool::Button("New Scene", Face::Normal, command(Command::NewScene)),
             Tool::Button("Epigraph", Face::Normal, command(Command::Epigraph)),
         ];
+        if self.side_preview.is_some() {
+            // The pane is half as wide then, and the button that turns the preview off must still fit.
+            let preview = tools.remove(11);
+            tools.splice(0..0, [preview, Tool::Gap]);
+        }
         let edge = rect.x + rect.width as i32 - self.s(8.);
         // A divider is drawn only when a tool follows it, so a narrow bar does not end with one.
         let mut gap = None;
@@ -734,6 +740,7 @@ impl App {
                 Hit::Command(Command::ToggleNote) => format.note,
                 Hit::Command(c @ (Command::AlignLeft | Command::AlignJustify)) => self.checked(*c),
                 Hit::Command(Command::RawView) => !self.settings.preview,
+                Hit::Command(c @ Command::PreviewChapter) => self.checked(*c),
                 _ => false,
             };
             let enabled = match &hit {
@@ -831,8 +838,11 @@ impl App {
             let size = self.settings.font_size * 2.;
             let colour = p.muted;
             let area = Rect { x: editor_rect.x, y: rect.y + (header + toolbar + find_height + padding / 2) as i32, width: editor_rect.width, height: band };
+            // The title is part of the page, so it is in the font of the text and not of the interface.
+            self.preview_font = Some(self.settings.editor_font.clone());
             let shown = self.fit(&title, area.width.saturating_sub(self.su(20.)) as f32, size);
             self.put(&shown, area, size, colour, Face::Bold, Align::Center);
+            self.preview_font = None;
             self.hits.push((area, Hit::Do(Act::RenameTitle)));
         }
         let mut settings = self.settings.clone();

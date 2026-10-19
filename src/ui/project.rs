@@ -219,7 +219,7 @@ impl App {
         let Opened { project, recovered, duplicate } = opened;
         let marker = Arc::new(RwLock::new(self.marker()));
         let storage = self.make_storage(&project, &marker);
-        let comments = project.work.read(COMMENTS).map(|b| CommentSet::parse(&b)).unwrap_or_default();
+        let comments = CommentSet::load(&project.work);
         let presets = project.work.read(PRESETS).map(|b| Presets::parse(&b)).unwrap_or_default();
         let history = History::load(&project.work);
         self.root = Some(project.work.root().to_path_buf());
@@ -279,6 +279,10 @@ impl App {
     /// Writes everything out and lets go of the project: final snapshot, repack, lock.
     pub(super) fn shutdown_project(&mut self) {
         self.sync_stale_marks();
+        // Dialogs, screens and the side preview belong to the project that is going away.
+        (self.form, self.parked_form, self.screen, self.overlay, self.pending_jump) = (None, None, None, None, None);
+        (self.side_preview, self.side_item, self.side_due, self.side_caret) = (None, None, None, None);
+        self.closed.clear();
         let Some(mut state) = self.project.take() else { return };
         self.root = None;
         self.storage = None;
@@ -374,7 +378,7 @@ impl App {
         }
         self.redraw();
     }
-    /// "Note 1", "Note 2", …: the first number no note in the tree already uses.
+    /// "Note 1", "Note 2", …: the first number after the count of notes that no note already uses.
     pub(super) fn next_note_title(tree: &manifest::Tree) -> String {
         let used: Vec<String> = tree.leaves(Section::Notes).iter().map(|(n, _)| n.title().to_owned()).collect();
         (tree.leaves(Section::Notes).len() + 1..).map(|n| format!("Note {n}")).find(|t| !used.contains(t)).unwrap()
@@ -391,6 +395,8 @@ impl App {
     }
     /// Deletes chapters, parts or notes after ONE safety snapshot that still holds them.
     pub(super) fn delete_nodes(&mut self, ids: &[String]) {
+        // The safety snapshot reads the files on disk, and the chapter's tabs are discarded below.
+        self.flush_tabs();
         let Some(state) = &mut self.project else { return };
         let tree = &state.core.manifest.tree;
         let ids: Vec<String> = ids.iter().filter(|id| tree.find(id).is_some()).cloned().collect();
@@ -516,7 +522,9 @@ impl App {
     }
     /// Keys while the tree owns the keyboard. Returns whether the key was used.
     pub(super) fn tree_key(&mut self, key: &Key, primary: bool, shift: bool) -> bool {
-        if self.project.is_none() || self.marked_ids().is_empty() {
+        // With nothing selected, an arrow selects the first row.
+        let arrow = matches!(key, Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown));
+        if self.project.is_none() || (self.marked_ids().is_empty() && !arrow) {
             return false;
         }
         match key {
@@ -656,8 +664,9 @@ impl App {
     // ---- saving ------------------------------------------------------------------------
 
     /// A chapter was written; record its word count.
-    pub(super) fn chapter_saved(&mut self, rel: &str, words: usize) {
-        let Some(state) = &mut self.project else { return };
+    pub(super) fn chapter_saved(&mut self, project: &Path, rel: &str, words: usize) {
+        // A write for the project before a switch.
+        let Some(state) = self.project.as_mut().filter(|s| s.core.path == project) else { return };
         if let Some(id) = state.core.id_of_file(rel) {
             let _ = state.core.set_words(&id, words as u32);
         }
@@ -828,9 +837,10 @@ impl App {
         tab.restore_cursor = Some(cursor);
         tab.edited = None;
         tab.marks.clear();
+        let epoch = tab.disk_epoch;
         let proxy = self.proxy.clone();
         storage.read(&path, Arc::new(move |event| {
-            let _ = proxy.send_event(UserEvent::Read(id, event));
+            let _ = proxy.send_event(UserEvent::Read(id, epoch, event));
         }));
     }
 }
@@ -839,11 +849,12 @@ impl App {
 impl App {
     fn make_storage(&self, project: &Project, marker: &Arc<RwLock<Marker>>) -> Arc<dyn Storage> {
         let proxy = self.proxy.clone();
+        let jw = project.path.clone();
         Arc::new(ProjectStorage::new(
             project.work.clone(),
             marker.clone(),
             Arc::new(move |rel, words| {
-                let _ = proxy.send_event(UserEvent::ChapterSaved(rel, words));
+                let _ = proxy.send_event(UserEvent::ChapterSaved(jw.clone(), rel, words));
             }),
         ))
     }
@@ -905,6 +916,14 @@ impl App {
         match result {
             Ok(opened) => {
                 self.flush_tabs();
+                // A write still under way was skipped by the flush; switching now would drop its tab.
+                if self.tabs.values().any(|t| t.saving && t.document.dirty()) {
+                    opened.project.abandon();
+                    self.pending_session = None;
+                    self.status = "Still saving… open the project again in a moment.".into();
+                    self.redraw();
+                    return;
+                }
                 self.attach_project(*opened, path);
                 if let Some(split) = self.pending_session.take() {
                     self.tabs.clear();
@@ -1113,8 +1132,10 @@ impl App {
             }
             _ => None,
         });
+        // Only the empty space below the last row means "to the end"; its own row or a heading means "stay".
+        let below_rows = self.hits.iter().filter(|(_, h)| matches!(h, Hit::Node(_))).all(|(r, _)| self.mouse.y >= (r.y + r.height as i32) as f64);
         let target = target.or_else(|| {
-            let over_tree = self.tree_rect.is_some_and(|r| contains(r, self.mouse.x, self.mouse.y));
+            let over_tree = below_rows && self.tree_rect.is_some_and(|r| contains(r, self.mouse.x, self.mouse.y));
             let section = self.project.as_ref()?.core.manifest.tree.locate(id)?.0;
             over_tree.then_some(DropTarget::End(section))
         });
@@ -1149,7 +1170,7 @@ impl App {
                 let Some(state) = &mut self.project else { return };
                 match crate::import::append(&mut state.core, &imported) {
                     Ok(count) => {
-                        state.comments = state.core.work.read(COMMENTS).map(|b| CommentSet::parse(&b)).unwrap_or_default();
+                        state.comments = CommentSet::load(&state.core.work);
                         state.touch();
                         self.status = format!("Imported {count} chapter{}.", if count == 1 { "" } else { "s" });
                     }

@@ -11,6 +11,8 @@ use std::{
 
 /// A lock whose heartbeat is older than this belongs to a computer that has probably gone.
 pub const STALE_SECONDS: i64 = 5 * 60;
+/// Heartbeats come once a minute; a holder silent for longer than this has missed two.
+const MISSED_SECONDS: i64 = 2 * 60;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockInfo {
@@ -38,7 +40,8 @@ impl Conflict {
             format!("{} on {}", self.holder.user, self.holder.host)
         };
         let seen = super::time::ago(self.holder.heartbeat, now);
-        if self.same_machine {
+        // A silent holder on this machine is a crash whose process id was reused, not a window.
+        if self.same_machine && !self.stale {
             format!("This project is already open in another JustWrite window ({who}, last active {seen}).")
         } else if self.stale {
             format!("This project was opened by {who}, last active {seen}. That computer may have closed it without releasing it.")
@@ -105,14 +108,19 @@ impl Lock {
                 let _ = fs::remove_file(&path);
                 continue;
             };
-            let same_machine = existing.host == info.host;
+            let mut same_machine = existing.host == info.host;
             if same_machine && existing.pid == info.pid {
                 replace(&path, &info)?;
                 return Ok(Acquired::Held(Self { path, info }));
             }
             if same_machine && !platform::process_alive(existing.pid) {
-                let _ = fs::remove_file(&path);
-                continue;
+                // Two computers can share a host name: a process missing here proves a crash only
+                // once the holder has also stopped its heartbeats. Until then the user decides.
+                if now - existing.heartbeat > MISSED_SECONDS {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                same_machine = false;
             }
             if force {
                 replace(&path, &info)?;
@@ -220,6 +228,8 @@ mod tests {
             token: "x".into(),
         };
         fs::write(lock_path(&jw), serde_json::to_string(&info).unwrap()).unwrap();
-        assert!(matches!(Lock::acquire(&jw, false, 10).unwrap(), Acquired::Held(_)));
+        // Still beating: it may be another computer of the same name.
+        assert!(matches!(Lock::acquire(&jw, false, 10).unwrap(), Acquired::Conflict(c) if !c.same_machine));
+        assert!(matches!(Lock::acquire(&jw, false, 1000).unwrap(), Acquired::Held(_)));
     }
 }

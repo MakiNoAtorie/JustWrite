@@ -175,7 +175,7 @@ commands![
     (Command::TogglePanel, "toggle_panel", "Toggle side panel", "Ctrl+Shift+O"),
     (Command::ToggleMarkers, "toggle_markers", "Show formatting and note markers", "Ctrl+M"),
     (Command::RawView, "raw_view", "Raw view: text as typed", ""),
-    (Command::PreviewChapter, "preview_chapter", "Preview this chapter", ""),
+    (Command::PreviewChapter, "preview_chapter", "Preview beside the text", ""),
     (Command::PreviewView, "preview_view", "Soft preview (editable)", ""),
     (Command::HideNotes, "hide_notes", "Hide notes", "Ctrl+Shift+Y"),
     (Command::PreviewNotes, "preview_notes", "Show notes in the preview", ""),
@@ -203,11 +203,15 @@ pub fn parse_shortcut(value: &str) -> Result<Option<Shortcut>, String> {
         key: String::new(),
     };
     for part in value.split('+') {
+        // A modifier named twice (`Ctrl+Ctrl+B`) is a mistake, like a second key.
+        let modifier = |on: &mut bool| if std::mem::replace(on, true) { Err(format!("Invalid shortcut: {value}")) } else { Ok(()) };
         match part.trim().to_lowercase().as_str() {
-            "ctrl" | "cmd" => shortcut.primary = true,
-            "shift" => shortcut.shift = true,
-            "alt" | "option" => shortcut.alt = true,
+            "ctrl" | "cmd" => modifier(&mut shortcut.primary)?,
+            "shift" => modifier(&mut shortcut.shift)?,
+            "alt" | "option" => modifier(&mut shortcut.alt)?,
             "" => return Err(format!("Invalid shortcut: {value}")),
+            // `+` splits the parts, so the key goes by name.
+            "plus" if shortcut.key.is_empty() => shortcut.key = "+".into(),
             key if shortcut.key.is_empty() => shortcut.key = key.into(),
             _ => return Err(format!("Invalid shortcut: {value}")),
         }
@@ -237,29 +241,67 @@ pub fn resolve(
     alt: bool,
     keymap: &BTreeMap<String, String>,
 ) -> Option<Command> {
-    // `=` and `+` are one key with or without Shift, depending on the keyboard layout.
-    let plus = matches!(key, "=" | "+");
-    let event = Shortcut {
-        key: if plus { "=".into() } else { key.to_lowercase() },
-        primary,
-        shift: shift && !plus,
-        alt,
-    };
+    let event = normalized(Shortcut { key: key.to_lowercase(), primary, shift, alt });
     COMMANDS.iter().find_map(|command| {
         let value = keymap
             .get(command.key)
             .map(String::as_str)
             .unwrap_or(command.shortcut);
-        let wanted = parse_shortcut(value).ok().flatten().map(|mut s| {
-            s.shift &= s.key != "=";
-            s
-        });
+        let wanted = parse_shortcut(value).ok().flatten().map(normalized);
         if wanted.as_ref() == Some(&event) {
             Some(command.id)
         } else {
             None
         }
     })
+}
+
+/// `=` and `+` are one key with or without Shift, depending on the keyboard layout.
+fn normalized(mut shortcut: Shortcut) -> Shortcut {
+    if shortcut.key == "+" {
+        shortcut.key = "=".into();
+    }
+    shortcut.shift &= shortcut.key != "=";
+    shortcut
+}
+
+/// The keymap of a settings file without the entries that cannot work: not text, no such
+/// command, or a broken shortcut; each goes into `warnings` and its command keeps its default.
+/// A shortcut chosen for two commands stays with the first; a chosen shortcut that is another
+/// command's default takes it from that command, as binding it on the keymap screen does.
+pub fn checked_keymap(table: &toml::Table, warnings: &mut Vec<String>) -> BTreeMap<String, String> {
+    let mut keymap = BTreeMap::new();
+    for (key, value) in table {
+        let problem = match value.as_str() {
+            None => Some("not text".to_owned()),
+            Some(_) if !COMMANDS.iter().any(|c| c.key == key) => Some("no such command".to_owned()),
+            Some(value) => parse_shortcut(value).err(),
+        };
+        match problem {
+            Some(problem) => warnings.push(format!("keymap.{key}: {problem}")),
+            None => {
+                keymap.insert(key.clone(), value.as_str().unwrap_or_default().to_owned());
+            }
+        }
+    }
+    prune_defaults(&mut keymap);
+    let mut chosen: Vec<Shortcut> = Vec::new();
+    for (key, value) in keymap.clone() {
+        let Some(shortcut) = parse_shortcut(&value).ok().flatten().map(normalized) else { continue };
+        if chosen.contains(&shortcut) {
+            warnings.push(format!("keymap.{key}: {value} is already used"));
+            keymap.remove(&key);
+        } else {
+            chosen.push(shortcut);
+        }
+    }
+    for command in COMMANDS {
+        let default = parse_shortcut(command.shortcut).ok().flatten().map(normalized);
+        if !keymap.contains_key(command.key) && default.is_some_and(|s| chosen.contains(&s)) {
+            keymap.insert(command.key.into(), String::new());
+        }
+    }
+    keymap
 }
 
 /// The defaults of every platform before a Mac got its own.
@@ -334,5 +376,6 @@ mod tests {
         assert_eq!(captured.unwrap().key, "f2");
         keys.insert("bold".into(), "".into());
         assert_eq!(resolve("b", true, false, false, &keys), None);
+        assert!(parse_shortcut("Ctrl+Ctrl+B").is_err() && parse_shortcut("Cmd+Ctrl+B").is_err());
     }
 }

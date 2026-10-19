@@ -51,9 +51,9 @@ fn css(preset: &Preset) -> String {
         EpubTheme::Modern => ("sans-serif", "0", "0.9em", "left"),
         EpubTheme::Plain => ("inherit", "0", "1em", "left"),
     };
+    // Without flush paragraphs after a break the text is indented there too.
+    let flush = if preset.flush_after_break { ", h1 + p, h2 + p, p.scene + p" } else { "" };
     let hyphens = if preset.hyphenate && preset.epub_theme != EpubTheme::Modern { "auto" } else { "manual" };
-    let scene = esc(&preset.scene_break);
-    let _ = scene;
     // The initial spans `drop_cap` lines of 1.45em; 0.7 is a usual cap height.
     let initial = match preset.drop_cap {
         0 => String::new(),
@@ -73,7 +73,7 @@ h1.chapter-title .chapter-number {{ display: block; font-size: 0.75em; font-weig
 h1.part-title {{ text-align: center; font-size: 1.8em; margin: 30% 0 1em 0; }}\n\
 h2.matter-title {{ text-align: center; font-size: 1.3em; margin: 2em 0 1.2em 0; }}\n\
 p {{ margin: 0 0 {spacing} 0; text-indent: {indent}; orphans: 2; widows: 2; }}\n\
-p.first, p.opening, h1 + p, h2 + p, p.scene + p {{ text-indent: 0; }}\n\
+p.first, p.opening{flush} {{ text-indent: 0; }}\n\
 p.ornament {{ text-align: center; text-indent: 0; margin: -1em 0 1.4em 0; }}\n\
 {initial}\
 p.scene {{ text-align: center; text-indent: 0; margin: 1.2em 0; page-break-after: avoid; }}\n\
@@ -200,7 +200,7 @@ pub fn write(doc: &Doc, preset: &Preset) -> io::Result<Vec<u8>> {
         if first_chapter_href.is_empty() {
             first_chapter_href = href.clone();
         }
-        let depth = usize::from(chapter.part.is_some() && preset.part_headings || doc.chapters.iter().take(i).any(|c| c.part.is_some()) && chapter.part.is_none() && false);
+        let depth = usize::from(chapter.part.is_some() && preset.part_headings );
         toc.push((title_text, href, depth));
     }
     matter(&mut items, &mut files, &mut toc, "acknowledgments", "acknowledgments", if spanish { "Agradecimientos" } else { "Acknowledgments" }, &doc.acknowledgments, true);
@@ -220,7 +220,7 @@ pub fn write(doc: &Doc, preset: &Preset) -> io::Result<Vec<u8>> {
             }
         }
         body.push_str("</section>");
-        let href = add_page(&mut items, &mut files, "comments", "Comments", body, "");
+        let href = add_page(&mut items, &mut files, "comments", if spanish { "Comentarios" } else { "Comments" }, body, "");
         toc.push((if spanish { "Comentarios" } else { "Comments" }.to_owned(), href, 0));
     }
 
@@ -374,6 +374,11 @@ fn chapter_page(chapter: &Chapter, preset: &Preset, language: Language) -> (Stri
         (Some(n), Some(t)) => format!("{n}: {t}"),
         (Some(n), None) => n.clone(),
         (None, Some(t)) => t.clone(),
+        // The navigation and the page title need a name even when the heading shows none.
+        (None, None) if chapter.title.trim().is_empty() => match chapter.number {
+            0 => super::preset::chapter_word(language).to_owned(),
+            n => format!("{} {}", super::preset::chapter_word(language), super::preset::number_text(n, preset.number_style, language)),
+        },
         (None, None) => chapter.title.clone(),
     };
     let mut body = String::from("<section epub:type=\"chapter\">\n");
@@ -391,15 +396,15 @@ fn chapter_page(chapter: &Chapter, preset: &Preset, language: Language) -> (Stri
         body.push_str(&format!("<p class=\"ornament\">{}</p>\n", esc(&preset.chapter_ornament)));
     }
     let mut after_break = true;
-    let mut opening = preset.drop_cap > 0;
-    for block in &chapter.blocks {
+    let cap_at = super::model::cap_paragraph(chapter, preset);
+    for (n, block) in chapter.blocks.iter().enumerate() {
         match block {
             Block::SceneBreak => {
                 body.push_str(&format!("<p class=\"scene\">{}</p>\n", esc(&sanitize_break(&preset.scene_break))));
                 after_break = true;
             }
             Block::Paragraph(inlines) => {
-                let class = if opening {
+                let class = if cap_at == Some(n) {
                     " class=\"opening\""
                 } else if after_break && preset.flush_after_break {
                     " class=\"first\""
@@ -407,7 +412,7 @@ fn chapter_page(chapter: &Chapter, preset: &Preset, language: Language) -> (Stri
                     ""
                 };
                 body.push_str(&format!("<p{class}>{}</p>\n", inline_html(inlines)));
-                (after_break, opening) = (false, false);
+                after_break = false;
             }
             Block::Quote(inlines, quote) => {
                 if quote.first {
@@ -539,9 +544,9 @@ pub(crate) mod tests {
         assert!(opf.contains("<dc:creator id=\"creator\">J. Q. Smith</dc:creator>") && opf.contains("<dc:subject>Sea stories</dc:subject>"));
         // Navigation lists the chapters, parts first.
         let nav = &parts["OEBPS/nav.xhtml"];
-        assert!(nav.contains("epub:type=\"toc\"") && nav.contains("Chapter 2: The Storm") && nav.contains("Part 1: The Sea"));
+        assert!(nav.contains("epub:type=\"toc\"") && nav.contains("Chapter 1: The Storm") && nav.contains("Part 1: The Sea"));
         assert!(nav.contains("epub:type=\"landmarks\""));
-        assert!(parts["OEBPS/text/contents.xhtml"].contains("Chapter 2: The Storm"));
+        assert!(parts["OEBPS/text/contents.xhtml"].contains("Chapter 1: The Storm"));
     }
 
     #[test]
@@ -552,7 +557,7 @@ pub(crate) mod tests {
         assert!(ch.contains("It began with a <em>whisper</em>.") && ch.contains("<strong>silence</strong>"));
         assert!(ch.contains("<p class=\"scene\">* * *</p>"));
         assert!(!ch.contains("cut this"), "notes are stripped");
-        assert!(ch.contains("<span class=\"chapter-number\">Chapter 1</span>") || ch.contains("Prologue"));
+        assert!(ch.contains("Prologue") && !ch.contains("chapter-number"), "a prologue takes no number");
         let two = &parts["OEBPS/text/ch002.xhtml"];
         assert!(two.contains("&quot;Run,&quot; she said.") || two.contains("\"Run,\" she said."));
         assert!(two.contains("<p class=\"opening\">") && two.contains("<p class=\"ornament\">❦</p>"));
@@ -587,7 +592,7 @@ pub(crate) mod tests {
         let doc = build(&src, &Scope::Whole, &p);
         let parts = parts_of(&write(&doc, &p).unwrap());
         assert!(parts["OEBPS/content.opf"].contains("<dc:language>es</dc:language>"));
-        assert!(parts["OEBPS/nav.xhtml"].contains("Capítulo 2: The Storm") && parts["OEBPS/nav.xhtml"].contains("Contenido"));
+        assert!(parts["OEBPS/nav.xhtml"].contains("Capítulo 1: The Storm") && parts["OEBPS/nav.xhtml"].contains("Contenido"));
         assert!(parts["OEBPS/text/ch001.xhtml"].contains("lang=\"es\""));
     }
 

@@ -21,7 +21,11 @@ history/blobs/<blake3>   the text of every version, stored once
 
 `manifest.json` carries `format` (`"justwrite"`) and `format_version` (an integer, `1` today). A
 program that finds a `format_version` higher than it knows refuses to open the file instead of
-risking damage; unknown fields in the JSON files are ignored and kept.
+risking damage. Fields it does not know are kept when the file is written again: in
+`manifest.json` (at the top, in the tree, its entries and the settings), `book.json`, each comment
+in `comments.json`, `history/snap/<id>.json`, `history/lines.json` (and each line) and each record
+of `history/index.jsonl`; a record of an unknown kind is kept whole. Elsewhere, for example in
+`export-presets.json` or a comment's replies, unknown fields are dropped.
 
 ## Text files
 
@@ -30,9 +34,8 @@ Text is UTF-8. Paragraphs are separated by a line break; there is no markup othe
 * `*italic*` and `**bold**`
 * a scene break is the line `###newscene###` (what the editor writes), or a line that holds only `#`,
   `***`, `* * *` or similar symbols
-* a line `## The storm ##` is a scene name. Directly under a break (or as the first line of the
-  chapter) it names that scene. The editor shows it bold and centred; exports and word counts leave
-  it out
+* a line `## The storm ##` (after trimming, `## `, a name, ` ##`) is a scene name wherever it stands
+  in the chapter. The editor shows it bold and centred; exports and word counts leave it out
 * **notes** are stored with private-use characters, independent of the marker the author types:
 
   | Character | Meaning |
@@ -48,8 +51,9 @@ Text is UTF-8. Paragraphs are separated by a line break; there is no markup othe
 
 ## The project tree
 
-`manifest.json` lists the manuscript and the notes as trees. A `part` holds chapters (or, in the
-notes, pages); a `chapter` or `page` names its text file by its id. Only the manuscript is exported.
+`manifest.json` lists the manuscript (chapters) and the notes (pages); a `chapter` or `page` names
+its text file by its id. Older files may hold `part` entries that group chapters or pages; they are
+flattened on reading, keeping the order, and the app makes no new ones. Only the manuscript is exported.
 Each entry keeps its word count so the tree can show totals without reading the files.
 
 ## Review comments

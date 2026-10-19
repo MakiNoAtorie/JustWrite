@@ -62,7 +62,8 @@ pub struct PartHeader {
 #[derive(Clone, Debug)]
 pub struct Chapter {
     pub id: String,
-    /// Position in the whole manuscript, so a single exported chapter keeps its number.
+    /// Position in the whole manuscript, so a single exported chapter keeps its number; 0 for a
+    /// prologue, an epilogue and the like, which are not numbered.
     pub number: usize,
     pub title: String,
     /// Set on the first chapter of a part.
@@ -414,11 +415,36 @@ pub fn parse_matter(text: &str) -> Vec<Vec<Inline>> {
         .collect()
 }
 
-/// Whether `title` is only the chapter's number ("Chapter 3", "3"), so no title line is wanted.
-fn number_of_chapter_title(title: &str, language: Language) -> bool {
-    let t = title.trim().to_lowercase();
-    let word = preset::chapter_word(language).to_lowercase();
-    t.strip_prefix(&word).is_some_and(|rest| rest.trim().chars().all(|c| c.is_ascii_digit() || c.is_alphabetic() && rest.len() < 4)) || t.chars().all(|c| c.is_ascii_digit()) && !t.is_empty()
+/// `title` without a leading label that only gives a chapter number ("Chapter 3", "Chapter
+/// Thirteen:", "Chapter XII."), which the heading prints itself; a title of digits alone is such a
+/// label when it is this chapter's number.
+fn without_number_label(title: &str, number: usize, language: Language) -> &str {
+    let t = title.trim();
+    if t.parse() == Ok(number) {
+        return "";
+    }
+    let word = preset::chapter_word(language);
+    let Some(rest) = t.get(..word.len()).filter(|w| w.to_lowercase() == word.to_lowercase()).map(|_| t[word.len()..].trim_start()) else { return t };
+    let end = rest.find(|c: char| c.is_whitespace() || c == ':' || c == '.').unwrap_or(rest.len());
+    let label = rest[..end].to_lowercase();
+    let is_number = !label.is_empty() && label.chars().all(|c| c.is_ascii_digit())
+        || (1..100).any(|n| [preset::NumberStyle::Roman, preset::NumberStyle::Words].into_iter().any(|style| preset::number_text(n, style, language).to_lowercase() == label));
+    if !is_number {
+        return t;
+    }
+    rest[end..].trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '.' | '-' | '–' | '—'))
+}
+
+/// Whether `title` names a chapter that takes no number: "Prologue", "Epilogue: Ten years later".
+fn unnumbered_title(title: &str) -> bool {
+    const WORDS: [&str; 19] = [
+        "prologue", "epilogue", "preface", "foreword", "introduction", "afterword", "interlude", "coda",
+        "prólogo", "prologo", "epílogo", "epilogo", "prefacio", "introducción", "interludio", "posfacio",
+        "prelude", "postscript", "preludio",
+    ];
+    let lower = title.trim().to_lowercase().replace('’', "'");
+    let first = lower.split(|c: char| !c.is_alphabetic()).next().unwrap_or("");
+    WORDS.contains(&first) || ["author's note", "nota del autor", "nota de la autora"].iter().any(|w| lower.starts_with(w))
 }
 
 /// The heading of a chapter as the preset wants it: (number line, title line).
@@ -431,9 +457,16 @@ pub fn heading_lines(chapter: &Chapter, preset: &Preset, language: Language) -> 
         )
     };
     let title = || {
-        let t = chapter.title.trim();
-        (!t.is_empty() && !number_of_chapter_title(t, language)).then(|| t.to_owned())
+        let t = without_number_label(&chapter.title, chapter.number, language);
+        (!t.is_empty()).then(|| t.to_owned())
     };
+    if chapter.number == 0 {
+        let title = chapter.title.trim();
+        return match preset.chapter_heading {
+            ChapterHeading::None => (None, None),
+            _ => (None, (!title.is_empty()).then(|| title.to_owned())),
+        };
+    }
     match preset.chapter_heading {
         ChapterHeading::None => (None, None),
         ChapterHeading::Number => (Some(number()), None),
@@ -441,6 +474,22 @@ pub fn heading_lines(chapter: &Chapter, preset: &Preset, language: Language) -> 
         ChapterHeading::NumberAndTitle => (Some(number()), title()),
     }
 }
+/// Which paragraph of the chapter's opening carries a raised or dropped initial: the first, or
+/// the second when the first is a one-line opener ("The north, 1802.") too short to run beside a
+/// dropped initial. Typeset output and EPUB use the same one.
+pub fn cap_paragraph(chapter: &Chapter, p: &Preset) -> Option<usize> {
+    if p.drop_cap == 0 {
+        return None;
+    }
+    // The paragraphs before the first scene break; an epigraph is passed over.
+    let opening = || chapter.blocks.iter().enumerate().take_while(|(_, b)| !matches!(b, Block::SceneBreak)).filter(|(_, b)| matches!(b, Block::Paragraph(_))).take(2);
+    // ponytail: characters per line estimated from the text width, not measured
+    let line = (p.page_width - p.margin_inside - p.gutter - p.margin_outside) * 72.0 / (p.font_size * 0.47);
+    let needed = (line * f32::from(p.drop_cap.max(2)) * 0.8) as usize;
+    let length = |b: &Block| b.text().chars().count();
+    opening().find(|(_, b)| p.drop_cap == 1 || length(b) >= needed).or_else(|| opening().next()).map(|(n, _)| n)
+}
+
 /// "Chapter 3: Title" on one line, for plain text, Markdown and tables of contents.
 pub fn heading_line(chapter: &Chapter, preset: &Preset, language: Language) -> String {
     match heading_lines(chapter, preset, language) {
@@ -463,7 +512,8 @@ pub fn part_heading(part: &PartHeader, preset: &Preset, language: Language) -> S
 fn export_comment(c: &Comment, chapter_title: &str) -> ExportComment {
     ExportComment {
         chapter: chapter_title.to_owned(),
-        quote: c.quote.clone(),
+        // The quote was cut from the stored text: its notes, note marks and `*` go.
+        quote: parse_text(&c.quote, false, &[]).iter().map(Block::text).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" "),
         body: c.body.clone(),
         replies: c.replies.iter().map(|r| (r.created, r.body.clone())).collect(),
         created: c.created,
@@ -491,7 +541,8 @@ pub fn build(source: &Source, scope: &Scope, preset: &Preset) -> Doc {
         if node.is_part() {
             continue;
         }
-        number += 1;
+        let numbered = !unnumbered_title(node.title());
+        number += usize::from(numbered);
         let first_of_part = part.map(|p| p.id().to_owned()).filter(|id| last_part.as_deref() != Some(id));
         if let Some(part) = part {
             if first_of_part.is_some() {
@@ -531,7 +582,7 @@ pub fn build(source: &Source, scope: &Scope, preset: &Preset) -> Doc {
         words += chapter_words as u64;
         chapters.push(Chapter {
             id: node.id().to_owned(),
-            number,
+            number: if numbered { number } else { 0 },
             title: node.title().to_owned(),
             part: part
                 .filter(|p| first_of_part.as_deref() == Some(p.id()))
@@ -601,7 +652,7 @@ pub(crate) mod testing {
         let m = Section::Manuscript;
         let prologue = Node::chapter("Prologue");
         let one = Node::chapter("The Storm");
-        let two = Node::chapter("Chapter 3");
+        let two = Node::chapter("Chapter 2");
         let page = Node::page("Characters");
         let mut texts = HashMap::new();
         texts.insert(prologue.id().to_owned(), n("It began with a *whisper*.\nThen **silence** fell. $$ cut this?\n#\nA second scene.\n"));
@@ -707,7 +758,7 @@ mod tests {
         let ids: Vec<String> = src.tree.leaves(Section::Manuscript).iter().map(|(n, _)| n.id().to_owned()).collect();
         let doc = build(&src, &Scope::Chapters(vec![ids[2].clone()]), &Preset::default());
         assert_eq!(doc.chapters.len(), 1);
-        assert_eq!(doc.chapters[0].number, 3);
+        assert_eq!(doc.chapters[0].number, 2);
         assert!(doc.chapters[0].part.is_none(), "only the first chapter of a part carries its header");
         let all = build(&src, &Scope::Whole, &Preset::default());
         assert_eq!(all.chapters[1].part.as_ref().map(|p| (p.number, p.title.as_str())), Some((1, "The Sea")));
@@ -722,13 +773,13 @@ mod tests {
         let doc = build(&src, &Scope::Whole, &Preset::default());
         let p = |h| Preset { chapter_heading: h, ..Preset::default() };
         let lang = Language::English;
-        assert_eq!(heading_line(&doc.chapters[1], &p(ChapterHeading::NumberAndTitle), lang), "Chapter 2: The Storm");
-        assert_eq!(heading_line(&doc.chapters[1], &p(ChapterHeading::Number), lang), "Chapter 2");
+        assert_eq!(heading_line(&doc.chapters[1], &p(ChapterHeading::NumberAndTitle), lang), "Chapter 1: The Storm");
+        assert_eq!(heading_line(&doc.chapters[1], &p(ChapterHeading::Number), lang), "Chapter 1");
         assert_eq!(heading_line(&doc.chapters[1], &p(ChapterHeading::Title), lang), "The Storm");
         assert_eq!(heading_line(&doc.chapters[1], &p(ChapterHeading::None), lang), "");
         // A title that only repeats the number is not printed twice.
-        assert_eq!(heading_lines(&doc.chapters[2], &p(ChapterHeading::NumberAndTitle), lang), (Some("Chapter 3".into()), None));
-        assert_eq!(heading_line(&doc.chapters[1], &p(ChapterHeading::NumberAndTitle), Language::Spanish), "Capítulo 2: The Storm");
+        assert_eq!(heading_lines(&doc.chapters[2], &p(ChapterHeading::NumberAndTitle), lang), (Some("Chapter 2".into()), None));
+        assert_eq!(heading_line(&doc.chapters[1], &p(ChapterHeading::NumberAndTitle), Language::Spanish), "Capítulo 1: The Storm");
         let part = doc.chapters[1].part.as_ref().unwrap();
         assert_eq!(part_heading(part, &Preset::default(), lang), "Part 1: The Sea");
     }
@@ -806,6 +857,53 @@ mod tests {
                 let _ = parse_text(&text, keep, &marks);
             }
         }
+    }
+
+    #[test]
+    fn a_title_that_names_its_number_is_not_printed_twice() {
+        let src = source();
+        let doc = build(&src, &Scope::Whole, &Preset::default());
+        let mut ch = doc.chapters[1].clone();
+        ch.number = 5;
+        let p = Preset { chapter_heading: ChapterHeading::NumberAndTitle, ..Preset::default() };
+        let mut line = |title: &str| {
+            ch.title = title.into();
+            heading_line(&ch, &p, Language::English)
+        };
+        assert_eq!(line("Chapter Thirteen"), "Chapter 5");
+        assert_eq!(line("Chapter One"), "Chapter 5");
+        assert_eq!(line("Chapter XII"), "Chapter 5");
+        assert_eq!(line("Chapter 1: The Storm"), "Chapter 5: The Storm");
+        assert_eq!(line("Chapter 1 The Storm"), "Chapter 5: The Storm");
+        assert_eq!(line("1984"), "Chapter 5: 1984");
+        assert_eq!(line("5"), "Chapter 5");
+        assert_eq!(line("Chapter of Shadows"), "Chapter 5: Chapter of Shadows");
+    }
+
+    #[test]
+    fn the_initial_goes_on_one_of_the_first_two_paragraphs() {
+        let src = source();
+        let p = Preset { drop_cap: 3, ..Preset::default() };
+        let mut ch = build(&src, &Scope::Whole, &p).chapters[0].clone();
+        let long = "word ".repeat(80);
+        ch.blocks = parse_text(&format!("Short.\n{long}\n"), false, &[]);
+        assert_eq!(cap_paragraph(&ch, &p), Some(1));
+        ch.blocks = parse_text(&format!("Short.\n\"Yes.\"\n\"No.\"\n{long}\n"), false, &[]);
+        assert_eq!(cap_paragraph(&ch, &p), Some(0), "never pages into the chapter");
+    }
+
+    #[test]
+    fn the_comments_appendix_quotes_the_text_without_notes() {
+        let mut src = source();
+        let id = src.tree.leaves(Section::Manuscript)[0].0.id().to_owned();
+        let text = src.texts[&id].clone();
+        // The second line, with its emphasis marks and its note.
+        let start = text.lines().next().unwrap().chars().count() + 1;
+        let len = text.lines().nth(1).unwrap().chars().count();
+        src.comments.add(&id, &text, start..start + len, "note", "", 1).unwrap();
+        let doc = build(&src, &Scope::Whole, &Preset { comments: CommentsMode::Appendix, ..Preset::default() });
+        let quote = &doc.appendix[0].quote;
+        assert!(quote.contains("silence") && !quote.contains('*') && !quote.contains("cut this"), "{quote:?}");
     }
 }
 

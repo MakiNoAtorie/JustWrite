@@ -201,7 +201,7 @@ impl Overlay {
         let at = self.caret();
         let field = self.input();
         let len = field.chars().count();
-        let target = if back { at.saturating_sub(1) } else { (at + 1).min(len) };
+        let target = crate::ui::app::forms::grapheme_step(field, at, !back).min(len);
         if delete {
             let (from, to) = (at.min(target), at.max(target));
             let bytes: Vec<_> = field.char_indices().map(|(i, _)| i).chain([field.len()]).collect();

@@ -46,29 +46,36 @@ pub enum Node {
         title: String,
         #[serde(default)]
         children: Vec<Node>,
+        /// Fields written by newer versions; kept on save.
+        #[serde(flatten)]
+        extra: serde_json::Map<String, serde_json::Value>,
     },
     Chapter {
         id: String,
         title: String,
         #[serde(default)]
         words: u32,
+        #[serde(flatten)]
+        extra: serde_json::Map<String, serde_json::Value>,
     },
     Page {
         id: String,
         title: String,
         #[serde(default)]
         words: u32,
+        #[serde(flatten)]
+        extra: serde_json::Map<String, serde_json::Value>,
     },
 }
 impl Node {
     pub fn chapter(title: &str) -> Self {
-        Self::Chapter { id: new_id(), title: title.into(), words: 0 }
+        Self::Chapter { id: new_id(), title: title.into(), words: 0, extra: Default::default() }
     }
     pub fn page(title: &str) -> Self {
-        Self::Page { id: new_id(), title: title.into(), words: 0 }
+        Self::Page { id: new_id(), title: title.into(), words: 0, extra: Default::default() }
     }
     pub fn part(title: &str) -> Self {
-        Self::Part { id: new_id(), title: title.into(), children: Vec::new() }
+        Self::Part { id: new_id(), title: title.into(), children: Vec::new(), extra: Default::default() }
     }
     pub fn id(&self) -> &str {
         match self {
@@ -119,12 +126,26 @@ pub struct Tree {
     pub manuscript: Vec<Node>,
     #[serde(default)]
     pub notes: Vec<Node>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 impl Tree {
     /// "Chapter 1", "Chapter 2", …: one more than the highest number a chapter already has, so a
-    /// prologue or an epilogue does not count.
+    /// prologue or an epilogue does not count. The number is the first word after "Chapter", in
+    /// digits or spelled out ("Chapter 3: The Storm", "Chapter Three"), or a title that is only a
+    /// number ("3").
     pub fn next_chapter_title(&self) -> String {
-        let numbers = self.leaves(Section::Manuscript).into_iter().filter_map(|(n, _)| n.title().trim().to_lowercase().strip_prefix("chapter")?.trim().parse::<usize>().ok());
+        const WORDS: [&str; 20] = [
+            "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+            "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty",
+        ];
+        let number = |title: &str| {
+            let title = title.trim().to_lowercase();
+            let Some(rest) = title.strip_prefix("chapter") else { return title.parse::<usize>().ok() };
+            let word = rest.split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty())?;
+            word.parse::<usize>().ok().or_else(|| WORDS.iter().position(|w| *w == word).map(|i| i + 1))
+        };
+        let numbers = self.leaves(Section::Manuscript).into_iter().filter_map(|(n, _)| number(n.title()));
         format!("Chapter {}", numbers.max().unwrap_or(0) + 1)
     }
     pub fn section(&self, section: Section) -> &Vec<Node> {
@@ -320,6 +341,9 @@ pub struct ProjectSettings {
     pub snapshots: SnapshotPolicy,
     /// Id of the export preset the Export command starts from.
     pub default_preset: String,
+    /// Fields written by newer versions; kept on save.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 impl Default for ProjectSettings {
     fn default() -> Self {
@@ -330,6 +354,7 @@ impl Default for ProjectSettings {
             goals: Goals::default(),
             snapshots: SnapshotPolicy::default(),
             default_preset: String::new(),
+            extra: Default::default(),
         }
     }
 }
@@ -417,11 +442,15 @@ mod tests {
 
     #[test]
     fn a_new_chapter_follows_the_highest_number() {
-        let next = |titles: &[&str]| Tree { manuscript: titles.iter().map(|t| Node::chapter(t)).collect(), notes: vec![] }.next_chapter_title();
+        let next = |titles: &[&str]| Tree { manuscript: titles.iter().map(|t| Node::chapter(t)).collect(), ..Default::default() }.next_chapter_title();
         assert_eq!(next(&[]), "Chapter 1");
         assert_eq!(next(&["Prologue"]), "Chapter 1");
         assert_eq!(next(&["Prologue", "Chapter 1"]), "Chapter 2");
         assert_eq!(next(&["chapter 4", "Chapter 2", "Epilogue"]), "Chapter 5");
+        assert_eq!(next(&["Chapter 3: The Storm"]), "Chapter 4");
+        assert_eq!(next(&["Chapter Three", "chapter 03"]), "Chapter 4");
+        assert_eq!(next(&["7"]), "Chapter 8");
+        assert_eq!(next(&["Chapters of my life", "One Night", "1984 Again"]), "Chapter 1");
     }
     #[test]
     fn ids_are_unique_and_short() {
@@ -507,6 +536,13 @@ mod tests {
         assert_eq!(titles(&back.tree), ["Prologue", "One", "Two", "Epilogue"]);
         assert!(back.extra.contains_key("future_feature"));
         assert!(back.to_json().contains("future_feature"));
+        // Unknown fields deeper in are kept too.
+        let mut deep = json.clone();
+        deep["tree"]["manuscript"][0]["colour"] = serde_json::json!("red");
+        deep["tree"]["pinboard"] = serde_json::json!([]);
+        deep["settings"]["dark_room"] = serde_json::json!(true);
+        let again = Manifest::parse(deep.to_string().as_bytes()).unwrap().to_json();
+        assert!(["colour", "pinboard", "dark_room"].iter().all(|k| again.contains(k)));
         assert_eq!(m.to_json().contains("\"format_version\": 1"), true);
         // Newer or foreign files are refused.
         json["format_version"] = serde_json::json!(99);

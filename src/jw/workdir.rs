@@ -19,6 +19,25 @@ const JOURNAL: &str = ".journal";
 const PACKED: &str = ".packed.json";
 const ORIGIN: &str = ".origin.json";
 
+/// Serialises journal appends with the trim at the end of a pack. Separate from
+/// `archive::WRITING`, which a pack holds for seconds.
+static JOURNAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Appends `bytes`, first ending a line a crash cut off so the two records do not glue together.
+fn append_line(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    if file.metadata()?.len() > 0 {
+        let mut last = [0u8];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            file.write_all(b"\n")?;
+        }
+    }
+    file.write_all(bytes)
+}
+
 #[derive(Serialize, Deserialize)]
 struct Origin {
     path: PathBuf,
@@ -88,8 +107,9 @@ impl WorkDir {
         let mut temporary = tempfile::Builder::new().prefix(".w-").suffix(".tmp").tempfile_in(parent)?;
         temporary.write_all(bytes)?;
         temporary.as_file().sync_all()?;
-        archive::persist(temporary, &target)?;
+        // Journalled before the rename: a crash in between leaves a spare dirty mark, not a lost one.
         self.journal("write", rel);
+        archive::persist(temporary, &target)?;
         Ok(())
     }
     /// Writes a content-addressed file once; an existing file of that name is already correct.
@@ -107,8 +127,7 @@ impl WorkDir {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut file = OpenOptions::new().create(true).append(true).open(target)?;
-        file.write_all(bytes)?;
+        append_line(&target, bytes)?;
         self.journal("write", rel);
         Ok(())
     }
@@ -134,9 +153,8 @@ impl WorkDir {
     }
     pub fn journal(&self, op: &str, rel: &str) {
         let line = serde_json::json!({ "t": super::time::now(), "op": op, "path": rel });
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(self.root.join(JOURNAL)) {
-            let _ = writeln!(file, "{line}");
-        }
+        let _lock = JOURNAL_LOCK.lock();
+        let _ = append_line(&self.root.join(JOURNAL), format!("{line}\n").as_bytes());
     }
     /// Files changed since the last pack, according to the journal.
     pub fn dirty(&self) -> BTreeSet<String> {
@@ -174,19 +192,33 @@ impl WorkDir {
     }
 
     /// Repacks the `.jw`. Fails with [`PackError::ExternalChange`] if the file on disk is not the
-    /// one this working copy last wrote, unless `overwrite` is set.
+    /// one this working copy last wrote, unless `overwrite` is set; that other version is then
+    /// kept beside it as "<name> (replaced <time>).jw".
     pub fn pack(&self, target: &Path, overwrite: bool) -> Result<(), PackError> {
         let _writing = archive::WRITING.lock();
         let previous_state = self.pack_state();
-        if !overwrite && target.exists() {
+        if target.exists() {
             if let Some(state) = &previous_state {
                 if archive::stamp(target).ok() != Some(state.jw) && self.origin().as_deref() == Some(target) {
-                    return Err(PackError::ExternalChange);
+                    if !overwrite {
+                        return Err(PackError::ExternalChange);
+                    }
+                    let stem = target.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    let when = super::time::local(super::time::now()).replace(':', "");
+                    fs::copy(target, target.with_file_name(format!("{stem} (replaced {when}).jw")))?;
                 }
             }
         }
-        let dirty = self.dirty();
-        let reuse = previous_state.as_ref().filter(|_| target.exists() && self.origin().as_deref() == Some(target));
+        // Lines journalled while the pack runs may be missing from the archive; they are kept below.
+        let (dirty, mark) = {
+            let _lock = JOURNAL_LOCK.lock();
+            (self.dirty(), fs::metadata(self.root.join(JOURNAL)).map_or(0, |m| m.len() as usize))
+        };
+        // Entries are raw-copied from the old `.jw` only when it is still the one written here; after
+        // an outside change (Overwrite) it holds the other computer's files.
+        let reuse = previous_state.as_ref().filter(|state| {
+            self.origin().as_deref() == Some(target) && archive::stamp(target).ok() == Some(state.jw)
+        });
         let state = archive::pack(
             &self.root,
             target,
@@ -194,8 +226,12 @@ impl WorkDir {
         )?;
         self.save_pack_state(&state)?;
         self.set_origin(target)?;
-        // The journal starts over: everything in it is now in the archive.
-        fs::write(self.root.join(JOURNAL), format!("{}\n", serde_json::json!({ "t": super::time::now(), "op": "pack" })))?;
+        // The journal starts over with what was written during the pack: the rest is in the archive.
+        let _lock = JOURNAL_LOCK.lock();
+        let old = fs::read(self.root.join(JOURNAL)).unwrap_or_default();
+        let mut journal = format!("{}\n", serde_json::json!({ "t": super::time::now(), "op": "pack" })).into_bytes();
+        journal.extend_from_slice(old.get(mark..).unwrap_or_default());
+        fs::write(self.root.join(JOURNAL), journal)?;
         Ok(())
     }
 }
@@ -237,7 +273,7 @@ pub fn open(data: &Path, jw: &Path) -> Result<Opened, String> {
         let work = WorkDir::at(root.clone());
         let origin = work.origin();
         if let Some(origin) = origin.as_ref().filter(|o| !same_file(o, jw)) {
-            if origin.exists() && !work.is_dirty() || origin.exists() && work.is_dirty() {
+            if origin.exists() {
                 // Another file with this identity is (or was) open here: this one is a copy.
                 duplicate = true;
                 manifest.id = new_id();
@@ -414,8 +450,9 @@ mod tests {
         let recovered = opened.recovered.unwrap();
         assert!(recovered.also_changed_outside);
         assert_eq!(opened.work.read_string("chapters/one.txt").unwrap(), "my unsaved edit");
-        // The user can choose to overwrite.
+        // The user can choose to overwrite; their version is kept beside it.
         opened.work.pack(&jw, true).unwrap();
+        assert!(fs::read_dir(out.path()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("book (replaced ")));
     }
 
     #[test]

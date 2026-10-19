@@ -10,8 +10,8 @@ splits, focus mode, word count, the performance gate (5 ms per edit, 60 Hz scrol
 
 ## Project structure
 
-* A tree with **Manuscript** (parts and chapters: add, rename, delete, drag to reorder; only this
-  is exported) and **Notes & research** (pages).
+* A tree with **Manuscript** (chapters: add, rename, delete, drag to reorder; only this is
+  exported; parts in older files are flattened on opening) and **Notes & research** (pages).
 * One tab per chapter or page; splits are allowed.
 * Word counts per chapter and in total, excluding notes. Optional project and session goals.
 
@@ -63,8 +63,9 @@ A standard ZIP with `manifest.json` (versioned), the chapter and page text, `com
 `history/`, `export-presets.json`, `book.json` and optional assets such as the cover. The app edits an
 unpacked working copy in its data folder with a change journal and repacks atomically on save, on
 close and every few minutes. A crash is recovered from the journal. A lock file warns against
-opening the project on two machines. The `.jw` extension is associated with the app on Windows
-and macOS. See [FORMAT.md](FORMAT.md).
+opening the project on two machines. The app registers `.jw` for the current user on Windows;
+on macOS the bundle declares the type, but opening a file from Finder does not reach the app yet
+(see the README). See [FORMAT.md](FORMAT.md).
 
 ## Import
 
@@ -75,7 +76,8 @@ with a comment marker (for example lines starting with `#`) converted to notes.
 
 A dialog with:
 
-* **Scope:** the current chapter, selected chapters, the whole manuscript, or any snapshot.
+* **Scope:** the current chapter, selected chapters, the whole manuscript, or any snapshot of any
+  line.
 * **Content:** notes stripped (with an option to include them); comments off, as DOCX comments or
   as an appendix; clean whitespace.
 * **Matter:** title page, table of contents, chapter titles, the scene-break symbol, the
@@ -120,12 +122,18 @@ stays the master copy and the app works offline as before.
 * Upload: after each save of the `.jw`; a linked project is saved 20 s after the writing stops,
   and when the project closes.
 * Download: when a linked project opens, when the window gets the focus, and every 60 s. A newer
-  cloud version replaces the local file only when nothing local is unsaved.
-* Never overwrite: an upload states the cloud version it replaces.
+  cloud version replaces the local `.jw` only when that file has not changed since the last sync.
+  If text was typed during the download, the window keeps it and the next save asks what to keep.
+* Nextcloud and OneDrive uploads are conditional: an upload states the cloud version it replaces
+  and is refused if another came in. Google Drive has no such condition: the app checks the
+  version before uploading and the revision list after; a version that came in between is
+  overwritten as the head, but it is kept for good in the file's revision history
+  (`keepForever`), the author is told, and the next sync merges it.
 * When both computers changed the project, the cloud version is merged in through the history.
   It is kept whole on a new line (`Cloud <date>`), with the snapshots only that computer had, and
   the text here is saved in a safety snapshot first. The two are compared with the newest snapshot
-  both have: a chapter changed on one side is taken from that side; a chapter changed on both is
+  both have: a chapter changed on one side is taken from that side; a chapter deleted on one side
+  and changed on the other is kept; a chapter changed on both is
   put together paragraph by paragraph; where both changed the same paragraph the text here stays
   and the author is told. A chapter list changed on both sides stays as it is here, with the
   chapters added there at its end. Review comments, book details and presets stay as they are
@@ -133,7 +141,10 @@ stays the master copy and the app works offline as before.
 * A cloud file of the same name that is another project is not touched: the local project goes
   up as `<name> (conflict, <computer>, <date>).jw`.
 * The sign-in (app password or refresh token) is in the operating system's secret store. OneDrive
-  and Google Drive need the client id of an app registration, in Settings.
+  and Google Drive need the client id of an app registration, in Settings; Google also needs its
+  client secret, which is kept in the secret store too.
+* Network limits: 15 s to resolve, connect and send the request headers, 60 s to wait for the
+  answer, 600 s in all (bodies have only this limit).
 
 ## Non-goals
 

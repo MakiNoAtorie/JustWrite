@@ -21,11 +21,18 @@ final class ProjectModel: ObservableObject {
         // The model watches the app, not a view: a view under the editor does not see the change.
         let center = NotificationCenter.default
         center.publisher(for: UIApplication.didEnterBackgroundNotification).sink { [weak self] _ in
-            // iOS gives about 30 s. What does not go up now goes at the next sync.
-            let task = UIApplication.shared.beginBackgroundTask()
-            Task {
-                await self?.sync()
+            // iOS gives about 30 s. What does not go up now goes at the next sync. A task not
+            // ended when the time is up gets the app killed instead of suspended.
+            var task = UIBackgroundTaskIdentifier.invalid
+            let end = {
+                guard task != .invalid else { return }
                 UIApplication.shared.endBackgroundTask(task)
+                task = .invalid
+            }
+            task = UIApplication.shared.beginBackgroundTask(expirationHandler: end)
+            Task { @MainActor in
+                await self?.sync()
+                end()
             }
         }.store(in: &watch)
         center.publisher(for: UIApplication.didBecomeActiveNotification).sink { [weak self] _ in

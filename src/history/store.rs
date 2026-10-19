@@ -20,7 +20,7 @@ pub const MAIN: &str = "Main";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
-    /// Taken by the author with a message. Never removed.
+    /// Taken by the author with a message. Never pruned; only the author deletes it.
     Manual,
     /// Taken by the timer or when closing. Old ones are thinned out.
     Auto,
@@ -43,6 +43,9 @@ pub struct SnapshotMeta {
     pub signature: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_from: Option<String>,
+    /// Fields written by newer versions; kept on save.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,21 +62,27 @@ pub struct SnapshotDetail {
     /// Blob of `comments.json`, if there was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comments: Option<String>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
     pub name: String,
     pub created: i64,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lines {
     pub current: String,
     pub lines: Vec<Line>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 impl Default for Lines {
     fn default() -> Self {
-        Self { current: MAIN.into(), lines: vec![Line { name: MAIN.into(), created: 0 }] }
+        Self { current: MAIN.into(), lines: vec![Line { name: MAIN.into(), created: 0, extra: Default::default() }], extra: Default::default() }
     }
 }
 
@@ -112,7 +121,12 @@ impl State {
         for section in [Section::Manuscript, Section::Notes] {
             for (node, _) in manifest.tree.leaves(section) {
                 let Some(file) = node.file() else { continue };
-                let bytes = work.read(&file).unwrap_or_default();
+                // A missing file has no known text, which is not the same as an empty one.
+                let bytes = match work.read(&file) {
+                    Ok(bytes) => bytes,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
                 let blob = hash(&bytes);
                 if let Some(store) = blobs {
                     store.write_once(&blob_path(&blob), &bytes)?;
@@ -177,18 +191,27 @@ pub struct History {
     /// Oldest first.
     pub snapshots: Vec<SnapshotMeta>,
     pub lines: Lines,
+    /// Index lines this version cannot read (a newer kind of snapshot); written back as they are.
+    unknown: Vec<String>,
 }
 
 impl History {
     pub fn load(work: &WorkDir) -> History {
         let mut snapshots = Vec::new();
+        let mut unknown = Vec::new();
         if let Ok(text) = work.read_string(INDEX) {
             for line in text.lines() {
-                // A line cut off by a crash is skipped.
-                if let Ok(meta) = serde_json::from_str::<SnapshotMeta>(line) {
-                    if !snapshots.iter().any(|s: &SnapshotMeta| s.id == meta.id) {
-                        snapshots.push(meta);
+                // A line cut off by a crash is skipped; a whole record of an unknown kind is kept.
+                match serde_json::from_str::<SnapshotMeta>(line) {
+                    Ok(meta) => {
+                        if !snapshots.iter().any(|s: &SnapshotMeta| s.id == meta.id) {
+                            snapshots.push(meta);
+                        }
                     }
+                    Err(_) if serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| v["id"].is_string()) => {
+                        unknown.push(line.to_owned());
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -200,13 +223,13 @@ impl History {
         // Lines named by snapshots always exist, even if lines.json was lost.
         for s in &snapshots {
             if !lines.lines.iter().any(|l| l.name == s.line) {
-                lines.lines.push(Line { name: s.line.clone(), created: s.time });
+                lines.lines.push(Line { name: s.line.clone(), created: s.time, extra: Default::default() });
             }
         }
         if !lines.lines.iter().any(|l| l.name == lines.current) {
             lines.current = lines.lines.first().map_or(MAIN.into(), |l| l.name.clone());
         }
-        History { snapshots, lines }
+        History { snapshots, lines, unknown }
     }
     pub(crate) fn save_lines(&self, work: &WorkDir) -> io::Result<()> {
         work.write(LINES, serde_json::to_string_pretty(&self.lines).map_err(io::Error::other)?.as_bytes())
@@ -233,7 +256,9 @@ impl History {
     }
     pub fn state(&self, work: &WorkDir, id: &str) -> io::Result<State> {
         let meta = self.get(id).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No such snapshot"))?;
-        let d = self.detail(work, id)?;
+        let mut d = self.detail(work, id)?;
+        // Snapshots taken before parts went are read like a manifest: flat.
+        d.tree.flatten_parts();
         Ok(State {
             label: if meta.message.is_empty() { crate::jw::time::local(meta.time) } else { meta.message.clone() },
             title: d.title,
@@ -285,6 +310,7 @@ impl History {
             tree: state.tree.clone(),
             items: state.items.clone(),
             comments: state.comments.clone(),
+            extra: Default::default(),
         };
         work.write(&snap_path(&id), serde_json::to_string(&detail).map_err(io::Error::other)?.as_bytes())?;
         let meta = SnapshotMeta {
@@ -297,6 +323,7 @@ impl History {
             items: state.items.len() as u32,
             signature: state.signature(),
             restored_from,
+            extra: Default::default(),
         };
         work.append(INDEX, format!("{}\n", serde_json::to_string(&meta).map_err(io::Error::other)?).as_bytes())?;
         self.snapshots.push(meta.clone());
@@ -327,7 +354,7 @@ impl History {
         if self.changed_since_head(project).map_err(|e| e.to_string())? {
             self.capture(project, Kind::Safety, &format!("Before starting \"{name}\""), now).map_err(|e| e.to_string())?;
         }
-        self.lines.lines.push(Line { name: name.to_owned(), created: now });
+        self.lines.lines.push(Line { name: name.to_owned(), created: now, extra: Default::default() });
         self.lines.current = name.to_owned();
         self.save_lines(&project.work).map_err(|e| e.to_string())?;
         self.capture(project, Kind::Manual, &format!("Start of \"{name}\" (from \"{leaving}\")"), now).map_err(|e| e.to_string())?;
@@ -335,7 +362,7 @@ impl History {
     }
     pub fn rename_line(&mut self, work: &WorkDir, old: &str, new: &str) -> Result<(), String> {
         let new = new.trim();
-        if new.is_empty() || new.len() > 60 {
+        if new.is_empty() || new.len() > 60 || new.chars().any(char::is_control) {
             return Err("Give the line a short name".into());
         }
         if self.lines.lines.iter().any(|l| l.name.eq_ignore_ascii_case(new) && l.name != old) {
@@ -363,6 +390,10 @@ impl History {
             out.push_str(&serde_json::to_string(s).map_err(io::Error::other)?);
             out.push('\n');
         }
+        for line in &self.unknown {
+            out.push_str(line);
+            out.push('\n');
+        }
         work.write(INDEX, out.as_bytes())
     }
     /// Changes the message of a snapshot.
@@ -378,19 +409,33 @@ impl History {
         for id in ids {
             work.remove(&snap_path(id))?;
         }
+        // A line left without snapshots has nothing to switch to; it goes, unless it is current.
+        let before = self.lines.lines.len();
+        let (snapshots, current) = (&self.snapshots, &self.lines.current);
+        self.lines.lines.retain(|l| l.name == *current || snapshots.iter().any(|s| s.line == l.name));
+        if self.lines.lines.len() != before {
+            self.save_lines(work)?;
+        }
         self.collect_garbage(work)
     }
-    /// Deletes blobs no snapshot refers to.
+    /// Deletes blobs no snapshot refers to. Nothing is deleted when a snapshot cannot be read.
     pub fn collect_garbage(&self, work: &WorkDir) -> io::Result<()> {
         let mut used = std::collections::HashSet::new();
-        for s in &self.snapshots {
-            if let Ok(d) = self.detail(work, &s.id) {
-                used.extend(d.items.values().map(|e| e.blob.clone()));
-                used.extend(d.comments);
-            }
+        let unknown = self.unknown.iter().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()?["id"].as_str().map(str::to_owned));
+        for id in self.snapshots.iter().map(|s| s.id.clone()).chain(unknown) {
+            let bytes = match work.read(&snap_path(&id)) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            // ponytail: one damaged snapshot file stops collection for good; its blobs are unknown.
+            let Ok(detail) = serde_json::from_slice::<SnapshotDetail>(&bytes) else { return Ok(()) };
+            used.extend(detail.items.values().map(|e| e.blob.clone()));
+            used.extend(detail.comments);
         }
         for name in work.list(&format!("{HISTORY}/blobs")).unwrap_or_default() {
-            if !used.contains(&name) {
+            // Hidden names (a temporary file left by a crash, `.DS_Store`) are not blobs.
+            if !name.starts_with('.') && !used.contains(&name) {
                 work.remove(&blob_path(&name))?;
             }
         }
@@ -497,5 +542,37 @@ mod tests {
         assert_eq!(history.current_line(), "Alternate ending");
         assert_eq!(History::load(&f.project.work).current_line(), "Alternate ending");
         assert_eq!(History::load(&f.project.work).head("Alternate ending").unwrap().kind, Kind::Manual);
+    }
+
+    #[test]
+    fn unknown_records_and_stray_files_survive_garbage_collection() {
+        let mut f = fixture();
+        let mut history = History::default();
+        let a = history.capture(&f.project, Kind::Manual, "a", 1).unwrap();
+        // A newer version's snapshot kind, with a field this one does not know.
+        f.project.write_text(&f.ids[0].clone(), "Only the future snapshot has this.\n").unwrap();
+        let future = history.capture(&f.project, Kind::Auto, "", 2).unwrap();
+        let line = serde_json::to_string(&future).unwrap().replace("\"auto\"", "\"milestone\"").replace("\"id\"", "\"colour\":\"red\",\"id\"");
+        f.project.work.write(INDEX, format!("{}\n{line}\n", serde_json::to_string(&a).unwrap()).as_bytes()).unwrap();
+        // A temporary file left by a crash among the blobs.
+        std::fs::write(f.project.work.root().join("history/blobs/.w-x.tmp"), b"x").unwrap();
+        let mut history = History::load(&f.project.work);
+        assert_eq!(history.snapshots.len(), 1);
+        history.new_line(&f.project, "Alt", 3).unwrap();
+        let alt = history.head("Alt").unwrap().id.clone();
+        history.remove_snapshots(&f.project.work, &[alt]).unwrap();
+        // The unknown record is still in the index with its blobs; the empty line stays as current.
+        let index = f.project.work.read_string(INDEX).unwrap();
+        assert!(index.contains("milestone") && index.contains("colour"));
+        let state = History::load(&f.project.work).state(&f.project.work, &a.id).unwrap();
+        assert!(state.text(&f.project.work, &f.ids[1]).is_some());
+        let blob = &history.detail(&f.project.work, &future.id).unwrap().items[&f.ids[0]].blob;
+        assert!(f.project.work.exists(&blob_path(blob)));
+        assert_eq!(history.current_line(), "Alt");
+        // Leaving it, then deleting its last snapshot, removes the line.
+        history.set_current_line(&f.project.work, MAIN).unwrap();
+        let ids: Vec<String> = history.on_line("Alt").map(|s| s.id.clone()).collect();
+        history.remove_snapshots(&f.project.work, &ids).unwrap();
+        assert!(!History::load(&f.project.work).lines.lines.iter().any(|l| l.name == "Alt"));
     }
 }

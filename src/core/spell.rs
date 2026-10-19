@@ -29,19 +29,19 @@ impl Speller {
             Language::Spanish => (ES_AFF, ES_DIC),
         };
         let dictionary = zspell::builder().config_str(aff).dict_str(dic).build().map_err(|e| format!("The dictionary could not be loaded: {e}"))?;
-        Ok(Self { dictionary, language, personal: RwLock::new(personal.iter().map(|w| w.to_lowercase()).collect()) })
+        Ok(Self { dictionary, language, personal: RwLock::new(personal.iter().map(|w| personal_key(w)).collect()) })
     }
     pub fn language(&self) -> Language {
         self.language
     }
     pub fn add(&self, word: &str) {
         if let Ok(mut set) = self.personal.write() {
-            set.insert(word.to_lowercase());
+            set.insert(personal_key(word));
         }
     }
     /// Whether `word` (letters, apostrophes and hyphens) is acceptable.
     pub fn check(&self, word: &str) -> bool {
-        let word: String = word.chars().map(|c| if c == '’' || c == 'ʼ' { '\'' } else { c }).collect();
+        let word = straight(word);
         if self.personal.read().is_ok_and(|set| set.contains(&word.to_lowercase())) {
             return true;
         }
@@ -63,6 +63,15 @@ impl Speller {
         }
         false
     }
+}
+
+/// Typographic apostrophes as the straight one, so `O’Brien` and `O'Brien` are one word.
+fn straight(word: &str) -> String {
+    word.chars().map(|c| if c == '’' || c == 'ʼ' { '\'' } else { c }).collect()
+}
+/// How a personal word is kept and looked up.
+fn personal_key(word: &str) -> String {
+    straight(word).to_lowercase()
 }
 
 /// Words made of letters, with apostrophes and hyphens between letters; `(char range, text)`.
@@ -144,6 +153,11 @@ mod tests {
         en.add("Quillfeather");
         assert!(en.check("quillfeather"));
         assert!(en.check("THE"));
+        // Added with a curly apostrophe (smart quotes), found either way, also after a reload.
+        en.add("O’Brienish");
+        assert!(en.check("O’Brienish") && en.check("O'Brienish"));
+        let reloaded = Speller::load(Language::English, &["O’Brienish".into()]).unwrap();
+        assert!(reloaded.check("O’Brienish"));
     }
 
     #[test]
