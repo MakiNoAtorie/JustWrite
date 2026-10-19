@@ -1993,6 +1993,12 @@ impl App {
                     self.edited(id);
                 }
             }
+            Command::Bracket => {
+                if let Some(id) = editable {
+                    self.tabs.get_mut(&id).unwrap().document.bracket();
+                    self.edited(id);
+                }
+            }
             Command::FontSmaller | Command::FontLarger => {
                 let step = if command == Command::FontLarger { 1. } else { -1. };
                 self.settings.font_size = (self.settings.font_size + step).clamp(10., 48.);
@@ -3740,6 +3746,9 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Backslash) => {
                         "\\".into()
+                    }
+                    winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::BracketLeft) => {
+                        "[".into()
                     }
                     _ => shortcut,
                 };

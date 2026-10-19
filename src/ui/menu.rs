@@ -58,6 +58,7 @@ pub const MENUS: &[(&str, char, Items)] = &[
         &[
             Some(Command::Bold),
             Some(Command::Italic),
+            Some(Command::Bracket),
             None,
             Some(Command::AlignLeft),
             Some(Command::AlignJustify),
@@ -147,6 +148,7 @@ pub const EDITOR_MENU: Items = &[
     None,
     Some(Command::Bold),
     Some(Command::Italic),
+    Some(Command::Bracket),
     Some(Command::ToggleNote),
     Some(Command::AddComment),
     Some(Command::AddWord),

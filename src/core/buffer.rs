@@ -475,6 +475,22 @@ impl Document {
         }
         true
     }
+    /// Puts the selection between brackets, or inserts `[_______]` with no selection.
+    /// What is inside the brackets stays selected, so typing replaces it.
+    pub fn bracket(&mut self) {
+        self.typing = false;
+        let range = self.selection();
+        let inner = if range.is_empty() { "_______".into() } else { self.text.slice(range.clone()).to_string() };
+        let revision = self.revision;
+        self.replace(range.clone(), &format!("[{inner}]"));
+        if self.revision != revision {
+            self.anchor = range.start + 1;
+            self.cursor = self.anchor + inner.chars().count();
+            if let Some(edit) = self.undo.last_mut() {
+                edit.after = (self.cursor, self.anchor);
+            }
+        }
+    }
     /// Wraps the selection in `mark` (`*` or `**`), or takes the marks off if it already has them.
     /// With nothing selected the word at the caret is used, or an empty pair is inserted.
     pub fn toggle_emphasis(&mut self, mark: &str) {
@@ -830,6 +846,21 @@ mod tests {
             es.type_text(&c.to_string(), Some((&options, Language::Spanish)));
         }
         assert_eq!(es.text.to_string(), "—Hola —dijo—. «Adiós»");
+    }
+    #[test]
+    fn bracket_wraps_the_selection_or_inserts_a_blank() {
+        let mut doc = Document::new(Rope::from_str("one two"));
+        doc.anchor = 4;
+        doc.cursor = 7;
+        doc.bracket();
+        assert_eq!(doc.text.to_string(), "one [two]");
+        assert_eq!(doc.selection(), 5..8);
+        doc.select(0, false);
+        doc.bracket();
+        assert_eq!(doc.text.to_string(), "[_______]one [two]");
+        assert_eq!(doc.selection(), 1..8);
+        doc.undo();
+        assert_eq!(doc.text.to_string(), "one [two]");
     }
     #[test]
     fn emphasis_toggles_on_selections_words_and_existing_marks() {

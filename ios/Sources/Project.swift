@@ -272,10 +272,11 @@ struct ReadingView: View {
 final class Field {
     weak var view: UITextView?
 
-    /// Puts `open` and `close` around the selection. With no selection the caret goes between them.
-    func wrap(_ open: String, _ close: String) {
+    /// Puts `open` and `close` around the selection, which stays selected. With no selection,
+    /// `blank` goes between them, selected.
+    func wrap(_ open: String, _ close: String, blank: String = "") {
         guard let view, let range = view.selectedTextRange else { return }
-        let picked = view.text(in: range) ?? ""
+        let picked = range.isEmpty ? blank : view.text(in: range) ?? ""
         view.replace(range, withText: open + picked + close)
         if let end = view.selectedTextRange?.end,
            let to = view.position(from: end, offset: -close.utf16.count),
@@ -323,6 +324,7 @@ struct ProseEditor: UIViewRepresentable {
         bar.items = [
             button("italic", "Italic") { [field] in field.wrap("*", "*") },
             button("bold", "Bold") { [field] in field.wrap("**", "**") },
+            button("square.dashed", "Brackets") { [field] in field.wrap("[", "]", blank: "_______") },
             button("note.text", "Note") { [field] in field.wrap("$$", "$$") },
             button("text.quote", "Quote") { [field] in field.wrap("> ", " <") },
             button("asterisk", "New scene") { [field] in field.wrap("\n\n###newscene###\n\n", "") },

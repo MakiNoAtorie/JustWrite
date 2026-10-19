@@ -330,6 +330,7 @@ impl App {
             | Command::Paste
             | Command::Bold
             | Command::Italic
+            | Command::Bracket
             | Command::ToggleNote
             | Command::NoteParagraph
             | Command::Find
@@ -679,6 +680,7 @@ impl App {
         let mut tools = vec![
             Tool::Button("B", Face::Bold, command(Command::Bold)),
             Tool::Button("I", Face::Italic, command(Command::Italic)),
+            Tool::Button("[ ]", Face::Normal, command(Command::Bracket)),
             Tool::Gap,
             Tool::Button("", Face::Normal, command(Command::AlignLeft)),
             Tool::Button("", Face::Normal, command(Command::AlignJustify)),
