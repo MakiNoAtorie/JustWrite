@@ -2,12 +2,16 @@
 //! without a window. The logic is in `Session`; the shell calls the C functions at the end.
 use crate::{
     cloud::{self, Ids, Synced},
-    core::notes::{self, Marker},
+    core::{
+        notes::{self, Marker},
+        prose, typography,
+    },
     history::{History, merge, prune},
     jw::{self, Node, Project, Section, project::OpenError},
 };
 use serde_json::{Value, json};
 use std::{
+    collections::{HashMap, HashSet},
     ffi::{CStr, CString, c_char},
     fs,
     path::{Path, PathBuf},
@@ -23,6 +27,9 @@ pub struct Session {
     data: PathBuf,
     project: Project,
     history: History,
+    /// The text last taken from the page for each id: the same draft sent again (its reply lost
+    /// when iOS froze the page) is not merged in a second time.
+    accepted: HashMap<String, String>,
 }
 
 /// What a sync did.
@@ -32,6 +39,24 @@ pub struct Round {
     pub changed: bool,
     /// For the author; empty when there is nothing to say.
     pub message: String,
+}
+
+/// What a save did.
+#[derive(Debug, PartialEq)]
+pub struct Saved {
+    pub words: u32,
+    /// The text as stored, after the typography pass and any merge, as `read` gives it: the page
+    /// shows it.
+    pub text: String,
+    /// The page's text after the typography pass, before any merge: the base of what the author
+    /// typed on while it went.
+    pub sent: String,
+    /// A sync had changed the chapter since the page read it, and the two merged.
+    pub merged: bool,
+    /// Both changed the same place, or the chapter is gone: the page's text is in the note page
+    /// of this title and id, and the chapter kept the synced one.
+    pub draft: Option<String>,
+    pub draft_id: Option<String>,
 }
 
 fn text(error: impl ToString) -> String {
@@ -87,7 +112,7 @@ impl Session {
             cloud::fetch(data, &Ids::default(), name, &jw)?;
         }
         let (project, history) = load(data, &jw)?;
-        Ok(Session { data: data.to_owned(), project, history })
+        Ok(Session { data: data.to_owned(), project, history, accepted: HashMap::new() })
     }
 
     /// Chapters and pages in reading order: id, title, section, part, words.
@@ -108,7 +133,48 @@ impl Session {
     }
     /// Stores the text; returns its word count.
     pub fn write(&mut self, id: &str, display: &str) -> Result<u32, String> {
-        self.project.write_text(id, &notes::to_neutral(display, &Marker::default()).0).map_err(text)
+        self.save(id, display, None).map(|saved| saved.words)
+    }
+    /// Stores the text with the project's typography rules applied, as the desktop types it.
+    /// `base` is the text the page read before editing: if a sync changed the chapter since, the
+    /// two merge, and when they cannot, nothing is lost: the page's text goes into a new page.
+    pub fn save(&mut self, id: &str, display: &str, base: Option<&str>) -> Result<Saved, String> {
+        let node = self.project.manifest.tree.find(id).map(|node| (node.title().to_owned(), node.words()));
+        // Deleted on the desktop: with a base the draft goes into a page below, without one it fails here.
+        let current = if node.is_some() || base.is_none() { Some(self.read(id)?) } else { None };
+        let settings = &self.project.manifest.settings;
+        let sent = typeset(display, base.or(current.as_deref()).unwrap_or_default(), settings.language, &settings.typography);
+        // Taken already: the chapter as it is now, which a sync may have changed since.
+        // ponytail: an edit that brings the text back to exactly the last one taken, after a sync
+        // changed it, is dropped too; a sequence number per draft if that ever happens.
+        if self.accepted.get(id).is_some_and(|last| last == display) {
+            let text = current.unwrap_or_else(|| sent.clone());
+            return Ok(Saved { words: node.map_or(0, |n| n.1), text, sent, merged: false, draft: None, draft_id: None });
+        }
+        let mut saved = Saved { words: 0, text: sent.clone(), sent, merged: false, draft: None, draft_id: None };
+        let neutral = |display: &str| notes::to_neutral(display, &Marker::default()).0;
+        if let Some(base) = base
+            && current.as_deref() != Some(base)
+        {
+            let both = current.as_deref().and_then(|current| merge::merge3(base, current, &saved.sent));
+            match both {
+                Some(both) => (saved.text, saved.merged) = (both, true),
+                None => {
+                    let title = node.as_ref().map_or("Phone draft".into(), |(title, _)| format!("Phone draft: {title}"));
+                    let page = self.add_page(&title)?;
+                    let words = self.project.write_text(&page, &neutral(&saved.sent)).map_err(text)?;
+                    self.accepted.insert(id.to_owned(), display.to_owned());
+                    // The chapter as it is; with no chapter, the text where it went.
+                    let (words, text) = (node.map_or(words, |n| n.1), current.unwrap_or_else(|| saved.sent.clone()));
+                    return Ok(Saved { words, text, draft: Some(title), draft_id: Some(page), ..saved });
+                }
+            }
+        }
+        saved.words = self.project.write_text(id, &neutral(&saved.text)).map_err(text)?;
+        self.accepted.insert(id.to_owned(), display.to_owned());
+        // `to_neutral` and back is not always the identity (`$$$` inside a line): the page's next base.
+        saved.text = self.read(id)?;
+        Ok(saved)
     }
 
     /// Adds a chapter at the end of the manuscript; returns its id. With no title it is numbered.
@@ -120,8 +186,57 @@ impl Session {
         self.project.add(Section::Manuscript, &[], end, node)?;
         Ok(id)
     }
+    /// Adds a page at the end of the notes; returns its id. With no title it is numbered.
+    pub fn add_page(&mut self, title: &str) -> Result<String, String> {
+        let numbered = self.project.manifest.tree.next_note_title();
+        let node = Node::page(if title.trim().is_empty() { &numbered } else { title.trim() });
+        let id = node.id().to_owned();
+        let end = self.project.manifest.tree.notes.len();
+        self.project.add(Section::Notes, &[], end, node)?;
+        Ok(id)
+    }
     pub fn rename(&mut self, id: &str, title: &str) -> Result<(), String> {
         self.project.rename(id, title)
+    }
+    /// One place up or down among its neighbours; at either end, nothing.
+    pub fn move_item(&mut self, id: &str, up: bool) -> Result<(), String> {
+        let tree = &self.project.manifest.tree;
+        let (section, path) = tree.locate(id).ok_or("No such item")?;
+        let (&at, parent) = path.split_last().ok_or("No such item")?;
+        let neighbours = if parent.is_empty() { tree.section(section).len() } else { tree.get(section, parent).map_or(0, |p| p.children().len()) };
+        // `move_node` counts the destination in the list as it is before the move.
+        let to = match up {
+            true if at > 0 => at - 1,
+            false if at + 1 < neighbours => at + 2,
+            _ => return Ok(()),
+        };
+        self.project.move_node(section, &path, parent, to)
+    }
+    /// The history keeps the text.
+    pub fn delete(&mut self, id: &str) -> Result<(), String> {
+        self.accepted.remove(id);
+        self.project.delete(id).map(drop)
+    }
+    /// Every line of a chapter or page that holds `query`, in any case, in reading order:
+    /// `[{id, title, line}]`, at most 200.
+    pub fn find(&self, query: &str) -> Result<Value, String> {
+        let query = query.to_lowercase();
+        let mut hits = Vec::new();
+        if query.is_empty() {
+            return Ok(json!(hits));
+        }
+        let tree = &self.project.manifest.tree;
+        'items: for (node, _) in tree.leaves(Section::Manuscript).into_iter().chain(tree.leaves(Section::Notes)) {
+            for line in self.read(node.id())?.lines() {
+                if line.to_lowercase().contains(&query) {
+                    hits.push(json!({ "id": node.id(), "title": node.title(), "line": line.trim() }));
+                    if hits.len() == 200 {
+                        break 'items;
+                    }
+                }
+            }
+        }
+        Ok(json!(hits))
     }
 
     /// Brings the project and its cloud file in line.
@@ -188,6 +303,15 @@ impl Session {
         self.project.close().map_err(text)?;
         synced
     }
+}
+
+/// The typography pass on the lines the page changed, those not in `reference`. An old line
+/// stays as it is: its straight quotes are not a change of the phone's that then conflicts with
+/// the desktop's. A scene break (`---`) is never a dash.
+fn typeset(display: &str, reference: &str, language: typography::Language, options: &typography::Typography) -> String {
+    let old: HashSet<&str> = reference.split('\n').collect();
+    let lines = display.split('\n').map(|line| if old.contains(line) || prose::is_scene_break(line) { line.to_owned() } else { typography::apply(line, language, options) });
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 // ---- the C side --------------------------------------------------------------------------------
@@ -629,6 +753,158 @@ Merge {round}.")).unwrap();
         if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(log) {
             let _ = file.write_all(format!("{}{out}", if fresh { header } else { "" }).as_bytes());
         }
+    }
+
+    /// A new project from the desktop, opened on the phone; the folders must outlive the session.
+    fn opened() -> (Session, String, [tempfile::TempDir; 3]) {
+        let base = cloud::tests::server();
+        let folders = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let [desk_data, phone_data, folder] = &folders;
+        cloud::tests::sign_in_to(&base, desk_data.path());
+        cloud::tests::sign_in_to(&base, phone_data.path());
+        let jw = folder.path().join("Novel.jw");
+        let mut desk = Project::create(desk_data.path(), &jw, "Novel").unwrap();
+        desk.pack(false).unwrap();
+        desk.abandon();
+        cloud::link(desk_data.path(), &jw).unwrap();
+        assert_eq!(cloud::sync(desk_data.path(), &Ids::default(), &jw).unwrap(), Synced::Uploaded);
+        let phone = Session::open(phone_data.path(), "Novel.jw").unwrap();
+        let chapter = phone.tree()[0]["id"].as_str().unwrap().to_owned();
+        (phone, chapter, folders)
+    }
+    fn titles(phone: &Session) -> Vec<String> {
+        phone.tree().as_array().unwrap().iter().map(|item| item["title"].as_str().unwrap().to_owned()).collect()
+    }
+
+    #[test]
+    fn the_web_page_adds_moves_deletes_and_finds() {
+        let (mut phone, one, _folders) = opened();
+        let note = phone.add_page("").unwrap();
+        assert_eq!(phone.add_page(" Places ").unwrap().len(), 12);
+        assert_eq!(phone.add_page("").unwrap(), phone.tree()[3]["id"]);
+        let two = phone.add_chapter("").unwrap();
+        let three = phone.add_chapter("").unwrap();
+        assert_eq!(titles(&phone), ["Chapter 1", "Chapter 2", "Chapter 3", "Note 1", "Places", "Note 3"]);
+        assert_eq!(phone.tree()[3]["section"], "notes");
+
+        // At the ends nothing moves; in the middle one place, either way, never into the notes.
+        phone.move_item(&one, true).unwrap();
+        phone.move_item(&three, false).unwrap();
+        phone.move_item(&note, true).unwrap();
+        assert_eq!(titles(&phone), ["Chapter 1", "Chapter 2", "Chapter 3", "Note 1", "Places", "Note 3"]);
+        phone.move_item(&two, true).unwrap();
+        assert_eq!(titles(&phone)[..3], ["Chapter 2", "Chapter 1", "Chapter 3"]);
+        phone.move_item(&two, false).unwrap();
+        phone.move_item(&two, false).unwrap();
+        assert_eq!(titles(&phone)[..3], ["Chapter 1", "Chapter 3", "Chapter 2"]);
+        assert!(phone.move_item("nothing", true).is_err());
+
+        phone.delete(&three).unwrap();
+        assert!(phone.read(&three).is_err());
+        assert_eq!(titles(&phone), ["Chapter 1", "Chapter 2", "Note 1", "Places", "Note 3"]);
+
+        // Through the notes of a chapter and the text of a page, in any case, in reading order.
+        phone.write(&one, "The harbour.\n\n  He left $$ check the HARBOUR name $$ at dawn.  \n").unwrap();
+        phone.write(&note, "Harbour: Puerto Viejo\n").unwrap();
+        assert_eq!(
+            phone.find("harbour").unwrap(),
+            json!([
+                { "id": one, "title": "Chapter 1", "line": "The harbour." },
+                { "id": one, "title": "Chapter 1", "line": "He left $$ check the HARBOUR name $$ at dawn." },
+                { "id": note, "title": "Note 1", "line": "Harbour: Puerto Viejo" },
+            ])
+        );
+        assert_eq!(phone.find("").unwrap(), json!([]));
+        assert_eq!(phone.find("nowhere").unwrap(), json!([]));
+        phone.close().unwrap();
+    }
+
+    #[test]
+    fn a_save_curls_the_quotes_and_merges_or_keeps_a_draft() {
+        let (mut phone, chapter, _folders) = opened();
+        // The project's own rules, as the desktop types them; a second pass changes nothing.
+        let saved = phone.save(&chapter, "\"Wait--it's 'late'...\" *she* said $$ check $$.\n", None).unwrap();
+        let curled = "“Wait—it’s ‘late’…” *she* said $$ check $$.\n";
+        assert_eq!(saved, Saved { words: 4, text: curled.into(), sent: curled.into(), merged: false, draft: None, draft_id: None });
+        assert_eq!(phone.read(&chapter).unwrap(), curled);
+        assert_eq!(phone.save(&chapter, curled, Some(curled)).unwrap().text, curled);
+
+        // A sync changed the first paragraph since the page read the chapter; the page the second.
+        let base = "One.\n\nTwo.\n";
+        phone.write(&chapter, base).unwrap();
+        phone.write(&chapter, "One, at the desk.\n\nTwo.\n").unwrap();
+        let saved = phone.save(&chapter, "One.\n\nTwo, \"on the phone\".\n", Some(base)).unwrap();
+        let both = "One, at the desk.\n\nTwo, “on the phone”.\n";
+        assert_eq!(saved, Saved { words: 8, text: both.into(), sent: "One.\n\nTwo, “on the phone”.\n".into(), merged: true, draft: None, draft_id: None });
+        assert_eq!(phone.read(&chapter).unwrap(), both);
+
+        // Both changed the same paragraph: the chapter keeps the synced text, the draft a page.
+        let saved = phone.save(&chapter, "One, on the phone.\n\nTwo.\n", Some(base)).unwrap();
+        let page = &phone.tree()[1];
+        let draft = Saved { words: 8, text: both.into(), sent: "One, on the phone.\n\nTwo.\n".into(), merged: false, draft: Some("Phone draft: Chapter 1".into()), draft_id: page["id"].as_str().map(str::to_owned) };
+        assert_eq!(saved, draft);
+        assert_eq!(phone.read(&chapter).unwrap(), both);
+        assert_eq!((&page["title"], &page["section"]), (&json!("Phone draft: Chapter 1"), &json!("notes")));
+        assert_eq!(phone.read(page["id"].as_str().unwrap()).unwrap(), "One, on the phone.\n\nTwo.\n");
+        // Sent again, its reply lost: no second page.
+        assert_eq!(phone.save(&chapter, "One, on the phone.\n\nTwo.\n", Some(base)).unwrap().draft, None);
+        assert_eq!(titles(&phone).len(), 2);
+        phone.close().unwrap();
+    }
+
+    #[test]
+    fn a_save_curls_only_the_changed_lines_and_takes_a_draft_once() {
+        let (mut phone, chapter, _folders) = opened();
+        // From the desktop, typed with the rules off: the old lines and the breaks stay as they are.
+        let old = "He said \"old\".\n\n---\n\nLast.\n";
+        phone.project.write_text(&chapter, old).unwrap();
+        let draft = "He said \"old\".\n\n---\n\nLast, \"new\"--now.\n\n* * *\n\n---\n";
+        let saved = phone.save(&chapter, draft, Some(old)).unwrap();
+        let typed = "He said \"old\".\n\n---\n\nLast, “new”—now.\n\n* * *\n\n---\n";
+        assert_eq!((saved.text.as_str(), saved.sent.as_str(), saved.merged), (typed, typed, false));
+        // The reply is what a read gives, which is the page's next base.
+        let saved = phone.save(&chapter, "lone $$$ inline\n", Some(typed)).unwrap();
+        assert_eq!(saved.text, phone.read(&chapter).unwrap());
+
+        // The page's write went, its reply was lost; the desktop then took a paragraph out.
+        let base = saved.text;
+        let draft = format!("{base}\nTwo, \"from the phone\".\n");
+        phone.save(&chapter, &draft, Some(&base)).unwrap();
+        phone.project.write_text(&chapter, "Desk.\n").unwrap();
+        // The same draft again changes nothing: the chapter as it is now.
+        let again = phone.save(&chapter, &draft, Some(&base)).unwrap();
+        assert_eq!((again.text.as_str(), again.words, again.merged, again.draft), ("Desk.\n", 1, false, None));
+        assert_eq!(phone.read(&chapter).unwrap(), "Desk.\n");
+
+        // Typed on while a merge went: the rest goes on the text sent, and merges cleanly.
+        let base = "One.\n\nTwo.\n";
+        phone.project.write_text(&chapter, base).unwrap();
+        phone.project.write_text(&chapter, "One, at the desk.\n\nTwo.\n").unwrap();
+        let first = phone.save(&chapter, "One.\n\nTwo, \"on\".\n", Some(base)).unwrap();
+        assert!(first.merged);
+        let second = phone.save(&chapter, "One.\n\nTwo, \"on\".\n\nThree.\n", Some(&first.sent)).unwrap();
+        assert_eq!((second.text.as_str(), second.merged, second.draft), ("One, at the desk.\n\nTwo, “on”.\n\nThree.\n", true, None));
+        phone.close().unwrap();
+    }
+
+    #[test]
+    fn a_draft_for_a_chapter_deleted_on_the_desktop_goes_into_a_page() {
+        let (mut phone, _, _folders) = opened();
+        let two = phone.add_chapter("Two").unwrap();
+        phone.write(&two, "Old.\n").unwrap();
+        // A sync took it away.
+        phone.project.delete(&two).unwrap();
+        let saved = phone.save(&two, "Old, \"kept\".\n", Some("Old.\n")).unwrap();
+        let page = phone.tree()[1].clone();
+        assert_eq!(page["title"], "Phone draft");
+        let kept = "Old, “kept”.\n";
+        assert_eq!(saved, Saved { words: 2, text: kept.into(), sent: kept.into(), merged: false, draft: Some("Phone draft".into()), draft_id: page["id"].as_str().map(str::to_owned) });
+        assert_eq!(phone.read(page["id"].as_str().unwrap()).unwrap(), kept);
+        // Sent again: no second page. With no base it is an error, as before.
+        assert_eq!(phone.save(&two, "Old, \"kept\".\n", Some("Old.\n")).unwrap().draft, None);
+        assert_eq!(titles(&phone), ["Chapter 1", "Phone draft"]);
+        assert!(phone.write(&two, "Other.\n").is_err());
+        phone.close().unwrap();
     }
 
     #[test]

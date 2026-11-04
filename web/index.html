@@ -1,0 +1,612 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="JustWrite">
+<meta name="theme-color" content="#faf8f4" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#211e1b" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon.png">
+<title>JustWrite</title>
+<style>
+@font-face { font-family: Libertinus; src: url(fonts/LibertinusSerif-Regular.otf); }
+@font-face { font-family: Libertinus; src: url(fonts/LibertinusSerif-Italic.otf); font-style: italic; }
+@font-face { font-family: Libertinus; src: url(fonts/LibertinusSerif-Bold.otf); font-weight: bold; }
+@font-face { font-family: Libertinus; src: url(fonts/LibertinusSerif-BoldItalic.otf); font-weight: bold; font-style: italic; }
+/* The Theme of ios/Sources/JustWriteApp.swift, which is src/render/theme.rs. */
+:root {
+  color-scheme: light dark;
+  --background: #faf8f4; --surface: #f1ede6; --text: #302b26; --muted: #6e6355;
+  --accent: #6b5741; --danger: #b8433f; --warning: #9a5a1f;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #211e1b; --surface: #29241f; --text: #e9e2d6; --muted: #a3988b;
+    --accent: #debb90; --danger: #e8837f; --warning: #e0a070;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--background); color: var(--text); }
+/* The page is the window: lists scroll in `main`, the text scrolls in its own box. */
+body {
+  font: 18px/1.6 Libertinus, Georgia, serif;
+  display: flex; flex-direction: column; height: 100vh; height: 100dvh;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+header { display: flex; align-items: center; gap: 4px; padding: 6px 8px; border-bottom: 1px solid var(--surface); }
+header h1 { flex: 1; margin: 0; font-size: 1.05em; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+header .side { flex: 0 0 auto; display: flex; align-items: center; min-width: 4em; }
+header .side:last-child { justify-content: flex-end; }
+button { font: inherit; color: var(--accent); background: none; border: 0; padding: 6px 8px; cursor: pointer; }
+button:disabled { color: var(--muted); }
+#notice { margin: 0; padding: 8px 12px; font-size: .85em; color: var(--warning); background: var(--surface); cursor: pointer; }
+#notice:empty { display: none; }
+main { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; width: 100%; max-width: 720px; margin: 0 auto; padding: 0 12px 24px; }
+.muted { color: var(--muted); }
+h2 { margin: 20px 0 6px; font-size: .8em; font-weight: normal; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+h3 { margin: 12px 0 4px; font-size: .9em; font-weight: normal; font-style: italic; color: var(--muted); }
+ul { list-style: none; margin: 0; padding: 0; border-radius: 10px; overflow: hidden; }
+li { display: flex; align-items: center; gap: 8px; padding: 10px 4px 10px 14px; background: var(--surface); border-bottom: 1px solid var(--background); cursor: pointer; }
+li:last-child { border-bottom: 0; }
+li .title { flex: 1; }
+li .words { color: var(--muted); font-variant-numeric: tabular-nums; }
+form, main.projects ul { margin-top: 20px; }
+input { display: block; width: 100%; margin: 0 0 8px; padding: 10px 12px; font: inherit; color: var(--text); background: var(--surface); border: 0; border-radius: 8px; }
+.footer { font-size: .85em; }
+.error { color: var(--danger); }
+/* The editor: the toolbar of the Swift ProseEditor over the text. */
+main.editor { display: flex; flex-direction: column; padding-bottom: 0; }
+.tools { display: flex; gap: 2px; overflow-x: auto; border-bottom: 1px solid var(--surface); }
+.tools button { min-width: 2.4em; }
+.tools button:nth-child(1) { font-style: italic; }
+.tools button:nth-child(2) { font-weight: bold; }
+textarea {
+  flex: 1; width: 100%; padding: 8px 0 24px; font: inherit; line-height: 1.6; color: var(--text);
+  background: transparent; border: 0; outline: none; resize: none; caret-color: var(--accent);
+}
+/* Reading: the ReadingView of the Swift shell. */
+.reading p { margin: 0 0 14px; }
+.reading .chapter { margin: 12px 0 24px; font-size: 1.8em; text-align: center; color: var(--muted); }
+.reading .quote { padding: 0 28px; font-style: italic; }
+.reading .name { text-align: center; font-weight: bold; color: var(--muted); }
+.reading .scene { text-align: center; color: var(--muted); padding: 6px 0; }
+.reading .note { color: var(--muted); }
+/* Offline: the mark in the header, and what needs the server greyed. */
+#offline { color: var(--warning); font-size: .75em; }
+body:not(.offline) #offline { display: none; }
+body.offline .uncached { color: var(--muted); }
+h2 { display: flex; align-items: baseline; justify-content: space-between; }
+h2 button { font-size: 1.15em; letter-spacing: 0; text-transform: none; padding: 0 4px; }
+.tools .step { margin-left: auto; }
+main.find form { margin-top: 16px; }
+.hit small { font-size: .8em; }
+</style>
+</head>
+<body>
+<header><span class="side" id="left"></span><h1 id="title"></h1><small id="offline">offline</small><span class="side" id="right"></span></header>
+<p id="notice"></p>
+<main></main>
+<script>
+"use strict";
+const $ = (selector) => document.querySelector(selector);
+const stored = (key, fallback) => { try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; } };
+
+const state = {
+  screen: localStorage.getItem("connected") ? "projects" : "connect",
+  projects: [],
+  project: null, // the file name of the open project
+  items: [],     // the `tree` of the open project
+  id: null,      // the chapter in the editor
+  text: "",      // its text as typed
+  base: "",      // its text as the server last had it
+  words: 0,
+  busy: false,   // a sync is under way: the editor takes no text, a merge may replace it
+  offline: false, // the last request found no server
+  menu: null,    // the row whose "…" is open
+  query: "",
+  hits: null,
+};
+// The last chapter list and the last 20 chapters read, to open them with no server.
+const cache = stored("cache", { project: null, items: [], chapters: [] });
+// Every edit, until the server has it: `draft:<id>` = {project, base, text}, one key each, read
+// when needed, so that two tabs never write over each other's drafts.
+const draftOf = (id) => stored("draft:" + id, null);
+const keep = (id, draft) => put("draft:" + id, draft);
+const drop = (id) => localStorage.removeItem("draft:" + id);
+const draftIds = () => Object.keys(localStorage).filter((key) => key.startsWith("draft:")).map((key) => key.slice(6));
+let timer = null;
+
+// Safari keeps about 5 MB for a page; past that a draft is lost unless it was sent.
+// ponytail: every keystroke stores the whole chapter; IndexedDB if a 40,000-word one lags.
+function put(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch { notify("The phone's storage for this page is full"); }
+}
+
+// Every call: POST JSON to api/<name> beside the page, so the token in the path goes along.
+async function api(name, args = {}, keepalive = false) {
+  const body = JSON.stringify(args);
+  let response;
+  try {
+    // Browsers refuse a keepalive body over 64 KB; a long chapter goes as a plain request.
+    response = await fetch("api/" + name, { method: "POST", headers: { "Content-Type": "application/json" }, body, keepalive: keepalive && new Blob([body]).size < 60000 });
+  } catch {
+    setOffline(true);
+    throw Object.assign(new Error("Offline"), { offline: true });
+  }
+  setOffline(false);
+  if (!response.ok) throw new Error("The server answered " + response.status);
+  const answer = await response.json();
+  // The server started again since: the project opens again and the call goes once more.
+  if (answer.error === "No project is open" && state.project && name !== "open") {
+    setItems(await api("open", { name: state.project }));
+    return api(name, args, keepalive);
+  }
+  if ("error" in answer) throw new Error(answer.error);
+  setTimeout(flush);
+  return answer.ok;
+}
+function setOffline(on) {
+  if (state.offline === on) return;
+  state.offline = on;
+  document.body.classList.toggle("offline", on);
+  for (const node of document.querySelectorAll(".online")) node.disabled = on;
+}
+function notify(text) { $("#notice").textContent = text; }
+function fail(error) {
+  if (error.offline) return notify(draftIds().length ? "Offline, kept on the phone" : "Offline");
+  // The library's wording is the desktop's menu.
+  if (error.message.startsWith("Cloud: connect to a service first")) {
+    localStorage.removeItem("connected");
+    notify("Connect to Nextcloud first");
+    return go("connect");
+  }
+  notify(error.message);
+}
+async function run(work) {
+  try { return await work(); } catch (error) { fail(error); }
+}
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+const button = (text, onclick, props = {}) => el("button", { type: "button", textContent: text, onclick, ...props });
+// A button that needs the server: greyed while offline.
+const net = (text, onclick, props = {}) => button(text, onclick, { className: "online", disabled: state.offline, ...props });
+const item = () => state.items.find((i) => i.id === state.id);
+const plain = (name) => name.replace(/\.jw$/i, "");
+const cached = (id) => cache.chapters.find((c) => c.id === id)?.base;
+function setItems(items) {
+  state.items = items;
+  Object.assign(cache, { project: state.project, items });
+  put("cache", cache);
+}
+function remember(id, base) {
+  cache.chapters = [{ id, base }, ...cache.chapters.filter((c) => c.id !== id)].slice(0, 20);
+  put("cache", cache);
+}
+
+function go(screen) { state.screen = screen; render(); }
+function render() {
+  const main = $("main");
+  // A list drawn again after a change keeps its place.
+  const top = main.className === state.screen ? main.scrollTop : 0;
+  main.replaceChildren();
+  main.className = state.screen;
+  ({ connect: renderConnect, projects: renderProjects, chapters: renderChapters, editor: renderEditor, reading: renderReading, find: renderFind })[state.screen](main);
+  main.scrollTop = top;
+}
+function header(title, left = [], right = []) {
+  $("#title").textContent = title;
+  $("#left").replaceChildren(...left);
+  $("#right").replaceChildren(...right);
+}
+
+// ---- Connect ----------------------------------------------------------------------------------
+
+function renderConnect(main) {
+  header("Nextcloud");
+  const account = stored("account", {});
+  const field = (placeholder, type, autocomplete, value = "") => el("input", { placeholder, type, autocomplete, value, autocapitalize: "off", spellcheck: false, required: true });
+  // Text, not `url`: the server may be typed without https://, which the library adds.
+  const server = field("Server (https://…)", "text", "url", account.server);
+  server.inputMode = "url";
+  const user = field("User", "text", "username", account.user);
+  const password = field("App password", "password", "current-password");
+  const submit = el("button", { type: "submit", textContent: "Connect", className: "online", disabled: state.offline });
+  const form = el("form", {}, server, user, password, submit,
+    el("p", { className: "footer muted", textContent: "Make an app password in the Nextcloud web settings: Security, Devices & sessions." }));
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    submit.disabled = true;
+    submit.textContent = "Connecting…";
+    const done = await run(() => api("connect", { server: server.value, user: user.value, password: password.value }));
+    submit.disabled = state.offline;
+    submit.textContent = "Connect";
+    if (done == null) return;
+    localStorage.setItem("account", JSON.stringify({ server: server.value, user: user.value }));
+    localStorage.setItem("connected", "1");
+    notify("");
+    openProjects();
+  };
+  main.append(form);
+}
+
+// ---- Projects ---------------------------------------------------------------------------------
+
+async function openProjects() {
+  go("projects");
+  try {
+    state.projects = await api("projects");
+  } catch (error) {
+    fail(error);
+    if (!error.offline || !cache.project) return;
+    state.projects = [cache.project];
+  }
+  if (state.screen === "projects") render();
+}
+function renderProjects(main) {
+  header("Projects", [], [button("Connection", () => { localStorage.removeItem("connected"); go("connect"); })]);
+  main.append(el("ul", {}, ...state.projects.map((name) => el("li", { className: name === cache.project ? "" : "uncached", onclick: () => openProject(name) }, el("span", { className: "title", textContent: plain(name) })))));
+}
+
+// ---- Chapters ---------------------------------------------------------------------------------
+
+async function openProject(name) {
+  Object.assign(state, { project: name, items: [], menu: null, hits: null });
+  go("chapters");
+  try {
+    setItems(await api("open", { name }));
+  } catch (error) {
+    if (!(error.offline && cache.project === name)) {
+      state.project = null;
+      go("projects");
+      return fail(error);
+    }
+    fail(error);
+    state.items = cache.items;
+  }
+  render();
+}
+async function refreshTree() {
+  const items = await run(() => api("tree"));
+  if (items) { setItems(items); if (state.screen === "chapters") render(); }
+}
+// A call that changes the tree, then the tree again; true when the server took it.
+async function change(call, args) {
+  const done = await run(async () => { await api(call, args); return true; });
+  await refreshTree();
+  return done === true;
+}
+function renderChapters(main) {
+  header(plain(state.project), [button("‹ Projects", openProjects)], [net("Find", () => go("find"))]);
+  if (!state.items.length) return main.append(el("p", { className: "muted", textContent: "Opening…" }));
+  const held = new Set(draftIds());
+  for (const [section, name, add] of [["manuscript", "Manuscript", net("+ chapter", () => addItem("add_chapter", "New chapter"))], ["notes", "Notes", net("+ page", () => addItem("add_page", "New page"))]]) {
+    main.append(el("h2", {}, el("span", { textContent: name }), add));
+    let part = null, list = null;
+    for (const row of state.items.filter((i) => i.section === section)) {
+      if (!list || row.part !== part) {
+        part = row.part;
+        if (part) main.append(el("h3", { textContent: part }));
+        list = main.appendChild(el("ul"));
+      }
+      const title = el("span", { className: "title", textContent: row.title });
+      list.append(row.id === state.menu
+        ? el("li", {}, title, ...rowMenu(row))
+        : el("li", { className: cached(row.id) == null && !held.has(row.id) ? "uncached" : "", onclick: () => edit(row) }, title,
+          el("span", { className: "words", textContent: row.words.toLocaleString() }),
+          button("…", (event) => { event.stopPropagation(); state.menu = row.id; render(); }, { ariaLabel: "More" })));
+    }
+  }
+  const total = state.items.filter((i) => i.section === "manuscript").reduce((sum, i) => sum + i.words, 0);
+  main.append(el("p", { className: "muted", textContent: `${total.toLocaleString()} words in the manuscript` }));
+}
+// Rename, move up, move down, delete: a first tap on Delete asks, a second within 3 s deletes.
+function rowMenu(row) {
+  const remove = net("Delete", () => {
+    // The draft goes only once the chapter has.
+    if (remove.textContent === "Delete?") return change("delete", { id: row.id }).then((done) => done && drop(row.id));
+    remove.textContent = "Delete?";
+    remove.classList.add("error");
+    setTimeout(() => { remove.textContent = "Delete"; remove.classList.remove("error"); }, 3000);
+  });
+  return [
+    net("Rename", () => rename(row)),
+    net("↑", () => change("move", { id: row.id, up: true }), { ariaLabel: "Move up" }),
+    net("↓", () => change("move", { id: row.id, up: false }), { ariaLabel: "Move down" }),
+    remove,
+    button("✕", () => { state.menu = null; render(); }, { ariaLabel: "Close" }),
+  ];
+}
+async function addItem(call, question) {
+  const title = prompt(question, "");
+  if (title !== null) await change(call, { title });
+}
+async function rename(row) {
+  const title = prompt("Rename", row.title);
+  if (title !== null && title !== row.title) await change("rename", { id: row.id, title });
+}
+
+// ---- Editor -----------------------------------------------------------------------------------
+
+// Opens the chapter: a draft over the server's text, the cached text with no server. With
+// `line`, from Find, the editor goes to that line.
+async function edit(row, line) {
+  let base;
+  try {
+    base = await api("read", { id: row.id });
+    remember(row.id, base);
+  } catch (error) {
+    base = error.offline ? cached(row.id) : undefined;
+    if (base == null && !draftOf(row.id)) return fail(error.offline ? new Error("Offline: this chapter is not on the phone") : error);
+  }
+  const draft = draftOf(row.id);
+  Object.assign(state, { id: row.id, base: base ?? draft.base, text: draft?.text ?? base, words: row.words, menu: null });
+  go("editor");
+  if (line == null) return;
+  const area = $("textarea");
+  const at = Math.max(0, area.value.indexOf(line)) + Math.max(0, line.toLowerCase().indexOf(state.query.toLowerCase()));
+  reveal(area, at, at + state.query.length);
+}
+// The height of the text before `from` is where the line is; it goes to the middle of the box.
+function reveal(area, from, to) {
+  const text = area.value;
+  area.value = text.slice(0, from);
+  const top = area.scrollHeight;
+  area.value = text;
+  area.scrollTop = top > area.clientHeight ? top - area.clientHeight / 2 : 0;
+  area.focus({ preventScroll: true });
+  area.setSelectionRange(from, to);
+}
+let queue = Promise.resolve();
+// Writes go one at a time, and each reads its draft when its turn comes: none goes twice.
+function send(id, keepalive = false) {
+  const turn = queue.then(() => write(id, keepalive));
+  queue = turn.catch(() => {});
+  return turn;
+}
+async function write(id, keepalive) {
+  const draft = draftOf(id);
+  if (!draft) return;
+  const saved = await api("write", { id, text: draft.text, base: draft.base }, keepalive);
+  const now = draftOf(id);
+  const typedOn = now != null && now.text !== draft.text;
+  // Typed on while it went: the rest goes on the text sent, so that a merge, or a change from
+  // the computer since the server took this draft once, merges again rather than being undone.
+  // On a conflict the text sent is in the new page, and what was typed since follows it there.
+  if (!typedOn) drop(id);
+  else if (saved.draft) {
+    keep(saved.draft_id, { project: now.project, base: saved.sent, text: now.text });
+    drop(id);
+  } else keep(id, { ...now, base: saved.sent });
+  remember(id, saved.text);
+  if (saved.draft) {
+    notify(`Changed on the computer too: your text is in the Notes page “${saved.draft}”${typedOn ? ", with what you typed since" : ""}.`);
+    refreshTree();
+  } else if (saved.merged) notify("Merged with the changes from the computer.");
+  if (state.id !== id) return;
+  Object.assign(state, { base: saved.text, words: saved.words });
+  showWords();
+  if (!typedOn || saved.draft) setText(saved.text);
+}
+async function save(keepalive = false) {
+  clearTimeout(timer);
+  if (state.id) await send(state.id, keepalive).catch(fail);
+}
+// Every draft of the open project goes, one at a time, with the base it was typed on.
+// A draft for a chapter deleted on the computer goes into a "Phone draft" page there.
+let flushing = false;
+async function flush() {
+  if (flushing || !state.project) return;
+  flushing = true;
+  for (const id of draftIds()) {
+    if (draftOf(id)?.project !== state.project) continue;
+    try { await send(id); } catch (error) { fail(error); if (error.offline) break; }
+  }
+  flushing = false;
+}
+async function leave() {
+  const saving = save();
+  state.id = null;
+  go("chapters");
+  await saving;
+  await refreshTree();
+}
+// Previous or next in reading order, chapters then pages.
+async function step(by) {
+  const row = state.items[state.items.findIndex((i) => i.id === state.id) + by];
+  if (!row) return;
+  await save();
+  await edit(row);
+}
+function showWords() {
+  const words = $("#words");
+  if (words) words.textContent = `${state.words.toLocaleString()} words`;
+}
+// Replaces the text only when it differs, and keeps the selection: the caret does not jump.
+function setText(text) {
+  state.text = text;
+  const area = $("textarea");
+  if (!area || area.value === text) return;
+  const old = area.value;
+  let [from, to] = [area.selectionStart, area.selectionEnd];
+  // The text after the caret unchanged (a `--` before it became `—`): the same distance from the end.
+  if (text.endsWith(old.slice(from))) [from, to] = [text.length - (old.length - from), text.length - (old.length - to)];
+  area.value = text;
+  area.setSelectionRange(Math.min(from, text.length), Math.min(to, text.length));
+}
+// The draft first, on the base it started from; the server after two seconds of quiet.
+function typed() {
+  state.text = $("textarea").value;
+  keep(state.id, { project: state.project, base: draftOf(state.id)?.base ?? state.base, text: state.text });
+  clearTimeout(timer);
+  timer = setTimeout(save, 2000);
+}
+// Puts `open` and `close` around the selection, which stays selected. With no selection,
+// `blank` goes between them, selected. As `Field.wrap` of the Swift editor.
+function wrap(open, close, blank = "") {
+  const area = $("textarea");
+  if (area.readOnly) return;
+  const [from, to] = [area.selectionStart, area.selectionEnd];
+  const picked = from === to ? blank : area.value.slice(from, to);
+  area.focus();
+  // insertText keeps the browser's undo; setRangeText is the fallback where it is gone.
+  if (!document.execCommand("insertText", false, open + picked + close)) area.setRangeText(open + picked + close, from, to);
+  area.setSelectionRange(from + open.length, from + open.length + picked.length);
+  typed();
+}
+function renderEditor(main) {
+  header(item()?.title ?? "", [button("‹ Chapters", leave)], [el("span", { id: "words", className: "muted" }), button("Read", () => go("reading"))]);
+  showWords();
+  // Pressing a button leaves the focus, and the selection, in the text.
+  const tool = (text, label, open, close, blank) => button(text, () => wrap(open, close, blank), { ariaLabel: label, onpointerdown: (event) => event.preventDefault() });
+  const at = state.items.findIndex((i) => i.id === state.id);
+  main.append(el("div", { className: "tools" },
+    tool("I", "Italic", "*", "*"),
+    tool("B", "Bold", "**", "**"),
+    tool("[ ]", "Brackets", "[", "]", "_______"),
+    tool("$$", "Note", "$$", "$$"),
+    tool("❝", "Quote", "> ", " <"),
+    tool("⁂", "New scene", "\n\n###newscene###\n\n", ""),
+    button("‹", () => step(-1), { className: "step", ariaLabel: "Previous chapter", disabled: at <= 0 }),
+    button("›", () => step(1), { ariaLabel: "Next chapter", disabled: at < 0 || at === state.items.length - 1 })));
+  main.append(el("textarea", { value: state.text, oninput: typed, readOnly: state.busy, spellcheck: true }));
+}
+
+// ---- Reading ----------------------------------------------------------------------------------
+
+// One block for each line with text: `Reading.blocks` of the Swift shell, the rules of
+// src/core/prose.rs made simple.
+function blocks(text) {
+  let quoted = false;
+  const out = [];
+  for (const raw of text.split(/\r\n|[\n\r\u2028\u2029\u0085]/)) {
+    let line = raw.trim();
+    if (!line) continue;
+    if (line.startsWith("## ") && line.endsWith(" ##") && [...line].length > 6) { out.push(["name", line.slice(3, -3)]); continue; }
+    const marks = [...new Set(line.replace(/\s/g, ""))];
+    const mark = marks[0];
+    if (line.toLowerCase() === "###newscene###" || (marks.length === 1 && "#*-_~=⁂".includes(mark) && (mark === "#" || [...line].length >= 3 || mark === "⁂"))) {
+      quoted = false;
+      out.push(["scene"]);
+      continue;
+    }
+    if (!quoted && line.startsWith(">")) { quoted = true; line = line.slice(1); }
+    if (!quoted) { out.push(["prose", line]); continue; }
+    if (line.endsWith("<")) { quoted = false; line = line.slice(0, -1); }
+    line = line.trim();
+    if (line) out.push(["quote", line]);
+  }
+  return out;
+}
+console.assert(JSON.stringify(blocks("a\n\n###newscene###\n## Two ##\n> q\nby <\nb")) === JSON.stringify([["prose", "a"], ["scene"], ["name", "Two"], ["quote", "q"], ["quote", "by"], ["prose", "b"]]), "blocks");
+
+// The notes for reading: a `$$$` line opens and closes a block note, whose lines become line
+// notes; hidden, every note goes, and the pieces between `$$` (or after an unclosed one) with it.
+// A `$$` after a backslash is a literal one. ponytail: a doubled backslash before it is not read.
+const MARKER = /(?<!\\)\$\$/;
+function notes(text, hide) {
+  let block = false;
+  const out = [];
+  for (const raw of text.split("\n")) {
+    if (raw.trim() === "$$$") { block = !block; continue; }
+    if (block) { if (!hide && raw.trim()) out.push("$$" + raw + "$$"); continue; }
+    out.push(hide ? raw.split(MARKER).filter((_, n) => n % 2 === 0).join("") : raw);
+  }
+  return out.join("\n");
+}
+console.assert(notes("a $$n$$ b\n$$$\nx\n$$$\nc $$line\n1 \\$$ 2", true) === "a  b\nc \n1 \\$$ 2" && notes("$$$\nx\n$$$", false) === "$$x$$", "notes");
+
+// `*italic*` and `**bold**` set, notes between `$$` in the muted colour: `Reading.line`.
+// ponytail: `***both***` comes out bold with stray stars; the rules of src/core/prose.rs if that matters.
+function inline(text) {
+  const out = [];
+  let at = 0;
+  for (const m of text.matchAll(/\*\*(.+?)\*\*|\*(.+?)\*/g)) {
+    out.push(text.slice(at, m.index), m[1] != null ? el("strong", {}, ...inline(m[1])) : el("em", {}, ...inline(m[2])));
+    at = m.index + m[0].length;
+  }
+  out.push(text.slice(at));
+  return out;
+}
+const line = (text) => text.split(MARKER).map((piece) => piece.replaceAll("\\$$", () => "$$"))
+  .flatMap((piece, n) => n % 2 ? [el("span", { className: "note" }, ...inline(piece))] : inline(piece));
+
+function renderReading(main) {
+  const hide = localStorage.getItem("hideNotes") === "1";
+  const toggle = () => { localStorage.setItem("hideNotes", hide ? "0" : "1"); render(); };
+  header(item()?.title ?? "", [button("‹ Chapters", leave)], [button(hide ? "Show notes" : "Hide notes", toggle), button("Edit", () => go("editor"))]);
+  main.append(el("p", { className: "chapter", textContent: item()?.title ?? "" }));
+  for (const [kind, text] of blocks(notes(state.text, hide))) {
+    if (kind === "scene") main.append(el("p", { className: "scene", textContent: "* * *" }));
+    else if (kind === "name") main.append(el("p", { className: "name", textContent: text }));
+    else main.append(el("p", { className: kind }, ...line(text)));
+  }
+}
+
+// ---- Find -------------------------------------------------------------------------------------
+
+function renderFind(main) {
+  header("Find", [button("‹ Chapters", () => go("chapters"))]);
+  const box = el("input", { type: "search", placeholder: "Find in the project", value: state.query, enterKeyHint: "search", autocapitalize: "off" });
+  const form = el("form", {}, box);
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    state.query = box.value;
+    const hits = await run(() => api("find", { query: box.value }));
+    if (hits) { state.hits = hits; render(); }
+  };
+  main.append(form);
+  if (!state.hits) return box.focus();
+  if (!state.hits.length) return main.append(el("p", { className: "muted", textContent: "Not found" }));
+  main.append(el("ul", {}, ...state.hits.map((hit) => el("li", { className: "hit", onclick: () => edit(state.items.find((i) => i.id === hit.id) ?? { id: hit.id, words: 0 }, hit.line) },
+    el("span", { className: "title" }, el("small", { className: "muted", textContent: hit.title }), el("br"), hit.line)))));
+}
+
+// ---- Sync -------------------------------------------------------------------------------------
+
+async function sync() {
+  if (!state.project || state.busy) return;
+  state.busy = true;
+  const area = $("textarea");
+  if (area) area.readOnly = true;
+  await run(async () => {
+    await save();
+    const round = await api("sync");
+    if (round.message) notify(round.message);
+    if (!round.changed) return;
+    setItems(await api("tree"));
+    if (state.id) {
+      state.base = await api("read", { id: state.id });
+      remember(state.id, state.base);
+      // A draft the server has not taken stays on screen; it merges through its base.
+      if (!draftOf(state.id)) setText(state.base);
+      state.words = item()?.words ?? state.words;
+    }
+    if (state.screen === "editor") showWords(); else render();
+  });
+  state.busy = false;
+  if ($("textarea")) $("textarea").readOnly = false;
+}
+
+// iOS gives a hidden page little time: the chapter goes first, then the sync. Shown again, or
+// back online, the sync round takes the drafts along.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") return sync();
+  if (state.project) save(true).then(() => api("sync", {}, true)).catch(() => {});
+});
+addEventListener("online", sync);
+$("#notice").onclick = () => notify("");
+// The shell offline; a service worker needs https or localhost, so over plain http it is not there.
+navigator.serviceWorker?.register("sw.js").catch(() => {});
+
+render();
+if (state.screen === "projects") openProjects();
+</script>
+</body>
+</html>

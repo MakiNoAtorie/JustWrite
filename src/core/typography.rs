@@ -152,34 +152,39 @@ pub fn on_type(before: &str, typed: char, language: Language, options: &Typograp
     }
 }
 
+/// The text as typing it on the desktop would have left it: each line replayed through
+/// [`on_type`], one character at a time. Only straight quotes, `-`, `.` and a digit after `‘`
+/// trigger a rule. Not safe to run twice: the digit rule turns `‘1984’` into `’1984’`, and `---`
+/// becomes `—-`; give it only the lines just typed.
+pub fn apply(text: &str, language: Language, options: &Typography) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, input) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let start = out.len();
+        for c in input.chars() {
+            match on_type(&out[start..], c, language, options) {
+                Some(r) => {
+                    for _ in 0..r.delete_before {
+                        out.pop();
+                    }
+                    out.push_str(&r.insert);
+                }
+                None => out.push(c),
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Types `input` one character at a time, applying the replacements, like the editor does.
-    fn type_all(input: &str, language: Language, options: &Typography) -> String {
-        let mut line = String::new();
-        for c in input.chars() {
-            if c == '\n' {
-                line.clear();
-                continue;
-            }
-            // Keep the whole text for assertions but only feed the current line to the rules.
-            match on_type(&line, c, language, options) {
-                Some(r) => {
-                    for _ in 0..r.delete_before {
-                        line.pop();
-                    }
-                    line.push_str(&r.insert);
-                }
-                None => line.push(c),
-            }
-        }
-        line
-    }
     #[test]
     fn english_quotes_and_apostrophes() {
         let o = Typography::default();
-        let t = |s: &str| type_all(s, Language::English, &o);
+        let t = |s: &str| apply(s, Language::English, &o);
         assert_eq!(t("\"Hello,\" she said."), "“Hello,” she said.");
         assert_eq!(t("It's 'quoted' text"), "It’s ‘quoted’ text");
         assert_eq!(t("(\"in parens\")"), "(“in parens”)");
@@ -190,34 +195,41 @@ mod tests {
     #[test]
     fn dashes_and_ellipsis() {
         let o = Typography::default();
-        assert_eq!(type_all("wait--what...", Language::English, &o), "wait—what…");
-        assert_eq!(type_all("a-b", Language::English, &o), "a-b");
+        assert_eq!(apply("wait--what...", Language::English, &o), "wait—what…");
+        assert_eq!(apply("a-b", Language::English, &o), "a-b");
         let off = Typography { em_dash: false, ellipsis: false, smart_quotes: false, dialogue_dash: false };
-        assert_eq!(type_all("a--b... \"x\"", Language::English, &off), "a--b... \"x\"");
+        assert_eq!(apply("a--b... \"x\"", Language::English, &off), "a--b... \"x\"");
     }
     #[test]
     fn spanish_quotes_nest_and_dialogue_uses_the_raya() {
         let o = Typography::default();
-        let t = |s: &str| type_all(s, Language::Spanish, &o);
+        let t = |s: &str| apply(s, Language::Spanish, &o);
         assert_eq!(t("Dijo \"hola\" y se fue"), "Dijo «hola» y se fue");
         assert_eq!(t("Dijo \"ella dijo \"no\" a todo\" y se fue"), "Dijo «ella dijo “no” a todo» y se fue");
         assert_eq!(t("-Hola -dijo Juan--. Adiós."), "—Hola —dijo Juan—. Adiós.");
         assert_eq!(t("--Hola"), "—Hola");
         assert_eq!(t("co-operar"), "co-operar");
         let plain = Typography { dialogue_dash: false, ..o };
-        assert_eq!(type_all("-Hola", Language::Spanish, &plain), "-Hola");
+        assert_eq!(apply("-Hola", Language::Spanish, &plain), "-Hola");
         // The raya is Spanish only.
-        assert_eq!(type_all("-Hello", Language::English, &o), "-Hello");
+        assert_eq!(apply("-Hello", Language::English, &o), "-Hello");
     }
     #[test]
     fn quotes_after_asterisks_dashes_and_digits() {
         let o = Typography::default();
-        let t = |s: &str| type_all(s, Language::English, &o);
+        let t = |s: &str| apply(s, Language::English, &o);
         assert_eq!(t("*\"Hola\"*"), "*“Hola”*");
         assert_eq!(t("\"I was--\""), "“I was—”");
         assert_eq!(t("Yes --\"no\""), "Yes —“no”");
         assert_eq!(t("the '90s"), "the ’90s");
         assert_eq!(t("see http://a.b/x--y"), "see http://a.b/x--y");
+    }
+    #[test]
+    fn the_pass_on_saved_text_keeps_lines_and_runs_twice_the_same() {
+        let o = Typography::default();
+        let once = apply("\"Hi,\" she said--it's 'late'...\n\"New line\" $$ a *note* $$\n", Language::English, &o);
+        assert_eq!(once, "“Hi,” she said—it’s ‘late’…\n“New line” $$ a *note* $$\n");
+        assert_eq!(apply(&once, Language::English, &o), once);
     }
     #[test]
     fn languages_round_trip_through_codes() {

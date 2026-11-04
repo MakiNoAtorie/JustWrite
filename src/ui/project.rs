@@ -358,7 +358,7 @@ impl App {
         let tree = &state.core.manifest.tree;
         let (section, index, node) = match kind {
             "page" => {
-                let title = if title.trim().is_empty() { Self::next_note_title(tree) } else { title.trim().to_owned() };
+                let title = if title.trim().is_empty() { tree.next_note_title() } else { title.trim().to_owned() };
                 (Section::Notes, tree.notes.len(), Node::page(&title))
             }
             _ => {
@@ -377,11 +377,6 @@ impl App {
             Err(error) => self.status = error,
         }
         self.redraw();
-    }
-    /// "Note 1", "Note 2", …: the first number after the count of notes that no note already uses.
-    pub(super) fn next_note_title(tree: &manifest::Tree) -> String {
-        let used: Vec<String> = tree.leaves(Section::Notes).iter().map(|(n, _)| n.title().to_owned()).collect();
-        (tree.leaves(Section::Notes).len() + 1..).map(|n| format!("Note {n}")).find(|t| !used.contains(t)).unwrap()
     }
     pub(super) fn rename_node(&mut self, id: &str, title: &str) {
         let Some(state) = &mut self.project else { return };

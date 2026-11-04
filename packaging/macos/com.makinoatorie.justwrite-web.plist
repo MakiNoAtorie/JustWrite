@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Keeps the web companion (justwrite-web) running at login. To load it:
+
+    cargo build -r          # builds justwrite-web with the others
+    mkdir -p ~/Library/Logs/JustWrite
+    sed "s|@HOME@|$HOME|g; s|@REPO@|$PWD|g" packaging/macos/com.makinoatorie.justwrite-web.plist \
+      > ~/Library/LaunchAgents/com.makinoatorie.justwrite-web.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.makinoatorie.justwrite-web.plist
+
+  The address with the token is the first line of the log. To stop it:
+    launchctl bootout gui/$(id -u)/com.makinoatorie.justwrite-web
+  Run from the repository; launchd expands no ~ or $HOME, hence the sed.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.makinoatorie.justwrite-web</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@REPO@/target/release/justwrite-web</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>@HOME@/Library/Logs/JustWrite/web.log</string>
+  <key>StandardErrorPath</key>
+  <string>@HOME@/Library/Logs/JustWrite/web.log</string>
+</dict>
+</plist>

@@ -1013,7 +1013,7 @@ impl App {
             self.status = "Open or create a project first.".into();
             return;
         };
-        let hint = Self::next_note_title(&state.core.manifest.tree);
+        let hint = state.core.manifest.tree.next_note_title();
         let fields = vec![Field::text("name", "Name", "").hint(&hint)];
         self.open_form(Form::new(FormKind::NewNote, "New note", fields).intro("Leave the name empty to use the suggested one.").submit("Create").width(460.));
     }

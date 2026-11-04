@@ -148,6 +148,11 @@ impl Tree {
         let numbers = self.leaves(Section::Manuscript).into_iter().filter_map(|(n, _)| number(n.title()));
         format!("Chapter {}", numbers.max().unwrap_or(0) + 1)
     }
+    /// "Note 1", "Note 2", …: the first number after the count of notes that no note already uses.
+    pub fn next_note_title(&self) -> String {
+        let notes = self.leaves(Section::Notes);
+        (notes.len() + 1..).map(|n| format!("Note {n}")).find(|t| !notes.iter().any(|(n, _)| n.title() == t)).unwrap()
+    }
     pub fn section(&self, section: Section) -> &Vec<Node> {
         match section {
             Section::Manuscript => &self.manuscript,

@@ -82,6 +82,10 @@ path = "src/bin/performance-check.rs"
 name = "large-file-check"
 path = "src/bin/large-file-check.rs"
 
+[[bin]]
+name = "justwrite-web"
+path = "src/bin/web.rs"
+
 # The Hunspell dictionaries expand large affix tables; keep that fast even in debug builds.
 [profile.dev.package.zspell]
 opt-level = 3
