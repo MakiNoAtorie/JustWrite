@@ -67,11 +67,11 @@ before. Both can run on the same Mac because their working copies are in differe
   the devices; `tailscale serve` (below) adds HTTPS on top.
 * **Data folder**: `<data_directory>/web` (`JUSTWRITE_DATA` respected), so the server's working
   copies, `cloud.json` and `projects/` never touch the desktop's.
-* **Its own keyring entry**: `cloud.rs` stores the app password under the fixed name `cloud`.
-  On the Mac the Keychain asks the user before a second program reads an item another program
-  made, and a launchd agent has no one to answer. The entry name becomes a parameter set once at
-  start (`cloud-web` for the server, about 5 lines in `cloud.rs`), so the server makes and reads
-  its own item.
+* **The app password in a file**: the desktop keeps it in the keyring under the name `cloud`.
+  The server keeps it in `<data>/secret`, owner-only, beside the token (`cloud::set_secret_file`
+  at start): a headless Linux server has no secret service, and on the Mac the Keychain asks the
+  user before a second program reads an item another program made, which a launchd agent has no
+  one to answer.
 * **One session**: the binary holds its own `Mutex<Option<Session>>`, as the C side of
   `mobile.rs` does (that global is private to it); a request waits for the one before it. A sync in progress makes a `write` wait, which is the "editor takes no text
   while a sync runs" rule of the iOS shell, enforced on the server instead.
@@ -199,12 +199,17 @@ The page keeps working with no connection, for editing only.
 cargo run --release --bin justwrite-web            # prints the address with the token
 ```
 
-On the Mac a launchd agent in `packaging/` keeps it running at login; the Mac must be awake for
-the phone to reach it. With Tailscale on both devices the address works from anywhere; on the
-home network alone it works at home. Running the server on the Nextcloud host instead is a later
-step: the binary builds on Linux with the usual windowing libraries present, because the library
-still carries the desktop dependencies; a `web` cargo feature that drops them is a day's work if
-that host is ever wanted.
+On a Linux server, `packaging/linux/justwrite-web.service` is a user unit for systemd; its
+comment has the install lines. The binary builds there with the four windowing packages the CI
+installs, because the library still carries the desktop dependencies; a `desktop` cargo feature
+that drops them for this binary is a mechanical change to the sixteen `cfg` gates that already
+exist for iOS, worth it only if the server is too small for a release build of the typesetter.
+Behind the HTTPS of the Nextcloud's reverse proxy, with `--listen 127.0.0.1:7272`, the service
+worker works and the home-screen icon opens with no connection.
+
+On the Mac a launchd agent in `packaging/macos` keeps it running at login; the Mac must be awake
+for the phone to reach it. With Tailscale on both devices the address works from anywhere; on
+the home network alone it works at home.
 
 ### Tests
 

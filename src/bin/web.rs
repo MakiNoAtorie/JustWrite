@@ -38,9 +38,10 @@ static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let listen = args.iter().position(|a| a == "--listen").and_then(|i| args.get(i + 1)).map_or("0.0.0.0:7272", String::as_str);
-    // The desktop's Keychain item belongs to the desktop program; reading it would ask the user.
-    cloud::set_secret_name("cloud-web");
     let data = platform::data_directory().join("web");
+    // Beside the token, not in the keyring: a headless server has none, and the Mac Keychain
+    // would ask before this program read the desktop's item.
+    cloud::set_secret_file(data.join("secret"));
     let token = token(&data).unwrap_or_else(|error| exit(&format!("the token in {} ({error})", data.display())));
     let listener = TcpListener::bind(listen).unwrap_or_else(|error| exit(&format!("listening on {listen} ({error})")));
     let port = listener.local_addr().map_or(7272, |a| a.port());

@@ -1,0 +1,24 @@
+# Keeps the web companion (justwrite-web) running on a Linux server, as the user it is installed
+# for. Build and install, as that user, from the repository:
+#
+#   sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev
+#   cargo build --release --bin justwrite-web
+#   mkdir -p ~/.config/systemd/user
+#   sed "s|@REPO@|$PWD|g" packaging/linux/justwrite-web.service > ~/.config/systemd/user/justwrite-web.service
+#   systemctl --user enable --now justwrite-web
+#   loginctl enable-linger $USER       # keeps user services running with nobody logged in
+#
+# The address with the token is in `journalctl --user -u justwrite-web`. The token and the app
+# password live in ~/.local/share/justwrite/web/, owner-only. With HTTPS in front (the reverse
+# proxy of the Nextcloud, say), listen on the loopback only: add `--listen 127.0.0.1:7272`.
+[Unit]
+Description=JustWrite web companion
+After=network-online.target
+
+[Service]
+ExecStart=@REPO@/target/release/justwrite-web
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

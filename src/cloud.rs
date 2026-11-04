@@ -26,15 +26,14 @@ const STATE: &str = "cloud.json";
 /// The other computer's version, downloaded for a merge; a name of its own for each sync, as a
 /// closing project's last sync can run beside the poll.
 const INCOMING: &str = "cloud-incoming";
-/// The keyring entry of the app password. A second program on the same machine (the web
-/// server) sets its own name: the Mac Keychain asks before one program reads another's item.
-static SECRET: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-fn secret_name() -> &'static str {
-    SECRET.get().copied().unwrap_or("cloud")
-}
-/// Sets the keyring entry name once, before any cloud call; later calls are ignored.
-pub fn set_secret_name(name: &'static str) {
-    let _ = SECRET.set(name);
+/// The keyring entry of the app password.
+const SECRET: &str = "cloud";
+/// The web server keeps the app password in this file instead: a headless Linux server has no
+/// secret service, and on a Mac the Keychain asks before one program reads another's item.
+static SECRET_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// Sets the file once, before any cloud call; later calls are ignored. Written owner-only.
+pub fn set_secret_file(path: PathBuf) {
+    let _ = SECRET_FILE.set(path);
 }
 const GRAPH: &str = "https://graph.microsoft.com/v1.0/me/drive/special/approot";
 const DRIVE: &str = "https://www.googleapis.com/drive/v3/files";
@@ -345,7 +344,10 @@ fn stored_secret() -> Result<String, String> {
     if let Some(secret) = TEST_SECRET.with(|s| s.borrow().clone()) {
         return Ok(secret);
     }
-    let bytes = platform::secret(secret_name())?.get_secret().map_err(|_| "Cloud: not signed in. Connect again.".to_owned())?;
+    let bytes = match SECRET_FILE.get() {
+        Some(file) => fs::read(file).map_err(|_| "Cloud: not signed in. Connect again.".to_owned())?,
+        None => platform::secret(SECRET)?.get_secret().map_err(|_| "Cloud: not signed in. Connect again.".to_owned())?,
+    };
     String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 fn store_secret(secret: &str) -> Result<(), String> {
@@ -354,7 +356,17 @@ fn store_secret(secret: &str) -> Result<(), String> {
         TEST_SECRET.set(Some(secret.to_owned()));
         return Ok(());
     }
-    platform::secret(secret_name())?.set_secret(secret.as_bytes()).map_err(|e| format!("Cloud: the sign-in could not be stored ({e})"))
+    let stored = |e: String| format!("Cloud: the sign-in could not be stored ({e})");
+    let Some(file) = SECRET_FILE.get() else {
+        return platform::secret(SECRET)?.set_secret(secret.as_bytes()).map_err(|e| stored(e.to_string()));
+    };
+    fs::write(file, secret).map_err(|e| stored(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).map_err(|e| stored(e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Asks the token endpoint for an access token and keeps the refresh token it may send along.
@@ -848,8 +860,13 @@ pub fn disconnect(data: &Path) -> String {
     if let (Some(account), Ok(secret)) = (State::load(data).account, stored_secret()) {
         revoke(&account, &secret);
     }
-    if let Ok(entry) = platform::secret(secret_name()) {
-        let _ = entry.delete_credential();
+    match SECRET_FILE.get() {
+        Some(file) => drop(fs::remove_file(file)),
+        None => {
+            if let Ok(entry) = platform::secret(SECRET) {
+                let _ = entry.delete_credential();
+            }
+        }
     }
     *TOKEN.lock().unwrap() = None;
     *REFUSED.lock().unwrap() = None;
