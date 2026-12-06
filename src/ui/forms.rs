@@ -779,6 +779,7 @@ impl App {
             Field::number("font_size", "Font size", s.font_size, 10., 48., 1., 0, "pt"),
             Field::number("line_height", "Line height", s.line_height, 1., 3., 0.1, 1, "×"),
             Field::number("paragraph_gap", "Space between paragraphs", s.paragraph_gap, 0., 2., 0.1, 1, "lines"),
+            Field::number("indent", "First-line indent", s.indent as f32, 0., 12., 1., 0, "en spaces"),
             Field::number("max_width", "Column width", s.max_width.unwrap_or(0.), 0., 3000., 40., 0, "px (0 is full width)"),
             Field::toggle("typewriter", "Typewriter scrolling", s.typewriter).hint("Keep the line you are typing in the middle"),
             Field::toggle("show_markers", "Show formatting marks", s.show_markers),
@@ -821,6 +822,7 @@ impl App {
         s.font_size = form.number("font_size");
         s.line_height = form.number("line_height");
         s.paragraph_gap = form.number("paragraph_gap");
+        s.indent = form.number("indent").round().clamp(0., 12.) as u8;
         let width = form.number("max_width");
         // Narrower than 240 px is too narrow to write in: anything but 0 is at least that.
         s.max_width = (width > 0.).then_some(width.max(240.));

@@ -365,7 +365,8 @@ impl EditorView {
         let (indent, justify) = if settings.preview {
             (self.indent_for(doc, line, start == line_start, settings), settings.preview_justify || settings.justify)
         } else {
-            (0, settings.justify)
+            // While writing every paragraph is indented, the first of a chapter too.
+            (if start == line_start { settings.indent } else { 0 }, settings.justify)
         };
         let initial = Initial {
             in_block: blocks.in_block(line),
@@ -799,7 +800,8 @@ mod tests {
         let mut blocks = BlockIndex::default();
         let marker = Marker::default();
         blocks.update(&doc.text, 0, &marker);
-        let mut settings = Settings::default();
+        // The tests measure unindented text unless they ask for an indent.
+        let mut settings = Settings { indent: 0, ..Settings::default() };
         edit(&mut settings);
         let mut view = EditorView::default();
         view.configure(&settings, "* * *");
@@ -839,6 +841,19 @@ mod tests {
         // With scene names locked a hash separator stays a symbol, markers or not.
         let (v, _) = view(text, 0, 800, |s| s.show_markers = true);
         assert!(shown(&v).contains("* * *") && !shown(&v).contains("#"), "{}", shown(&v));
+    }
+
+    #[test]
+    fn raw_view_indents_every_paragraph_the_first_too() {
+        let text = "First *one*\nSecond\n\n> A letter. <\n";
+        let (v, _) = view(text, 14, 800, |s| s.indent = 3);
+        let indent = "\u{2002}".repeat(3);
+        assert_eq!(v.tiles[0].preview.text, format!("{indent}First one\n"));
+        assert_eq!(v.tiles[1].preview.text, format!("{indent}Second\n"));
+        assert!(!shown(&v).contains(&format!("{indent}A letter")), "a set-off block is not indented: {}", shown(&v));
+        // The caret at a paragraph's start sits after the indent.
+        let (unindented, _) = view(text, 14, 800, |_| {});
+        assert!(v.caret_at(0).unwrap().0 > unindented.caret_at(0).unwrap().0 + 10.);
     }
 
     #[test]
@@ -982,9 +997,10 @@ mod tests {
 {}
 {}
 ", uneven(300), uneven(40), uneven(500));
-        let (mut v, doc) = view(&text, 0, 600, |_| {});
-        let rows: Vec<usize> = v.screen_rows().into_iter().map(|r| r.0).collect();
+        // With the default indent, so that the rows are those an indented paragraph has.
         let settings = Settings::default();
+        let (mut v, doc) = view(&text, 0, 600, |s| s.indent = settings.indent);
+        let rows: Vec<usize> = v.screen_rows().into_iter().map(|r| r.0).collect();
         let mut blocks = BlockIndex::default();
         blocks.update(&doc.text, 0, &Marker::default());
         let rect = v.rect.unwrap();

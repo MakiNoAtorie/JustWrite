@@ -15,6 +15,9 @@ pub struct Settings {
     pub line_height: f32,
     /// Extra space between paragraphs, in lines of text.
     pub paragraph_gap: f32,
+    /// First-line indent of each paragraph while writing, in en spaces (half an em each); 0 for
+    /// none. The preview indents as the export preset does instead.
+    pub indent: u8,
     #[serde(default)]
     pub max_width: Option<f32>,
     pub typewriter: bool,
@@ -78,6 +81,7 @@ impl Default for Settings {
             font_size: 18.,
             line_height: 1.6,
             paragraph_gap: 0.4,
+            indent: 3,
             max_width: Some(720.),
             typewriter: false,
             autosave: true,
@@ -165,6 +169,9 @@ impl Settings {
         }
         if !(0.0..=2.0).contains(&self.paragraph_gap) {
             return Some("Space between paragraphs must be between 0 and 2 lines".into());
+        }
+        if self.indent > 12 {
+            return Some("First-line indent must be between 0 and 12".into());
         }
         if !(1..=60).contains(&self.repack_minutes) {
             return Some("The file is saved every 1 to 60 minutes".into());
