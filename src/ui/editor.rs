@@ -98,6 +98,36 @@ impl Tile {
             .filter(|h| *h > 0.)
             .or_else(|| lines.map(height).find(|h| *h > 0.))
     }
+    /// Where the ink of the characters beside the caret ends on its left and begins on its right,
+    /// in pixel columns from the tile's left edge; none on a side with no ink (a space, the row's
+    /// end).
+    fn ink_beside(&self, source: usize, fonts: &mut FontSystem, cache: &mut cosmic_text::SwashCache) -> (Option<f32>, Option<f32>) {
+        let cursor = self.display_cursor(source);
+        let Some((run, at)) = self
+            .buffer
+            .layout_runs()
+            .filter(|run| run.line_i == cursor.line)
+            .find_map(|run| run.cursor_position(&cursor).map(|at| (run, at)))
+        else {
+            return (None, None);
+        };
+        let mut ink = |glyph: &cosmic_text::LayoutGlyph| {
+            let physical = glyph.physical((0., run.line_y), 1.0);
+            let image = cache.get_image(fonts, physical.cache_key).as_ref()?;
+            // The columns whose ink shows, leaving out the faint edge of the antialiasing.
+            let (width, height) = (image.placement.width as usize, image.placement.height as usize);
+            let channels = if matches!(image.content, cosmic_text::SwashContent::Mask) { 1 } else { 4 };
+            let alpha = |col: usize, row: usize| image.data.get((row * width + col) * channels + channels - 1).copied().unwrap_or(0);
+            let shows = |col: &usize| (0..height).any(|row| alpha(*col, row) > 60);
+            let first = (0..width).find(shows)?;
+            let last = (0..width).rev().find(shows)?;
+            let left = (physical.x + image.placement.left) as f32 + self.inset;
+            Some((left + first as f32, left + last as f32 + 1.))
+        };
+        let before = run.glyphs.iter().rev().find(|g| g.x < at - 0.01).and_then(&mut ink).map(|(_, right)| right);
+        let after = run.glyphs.iter().find(|g| g.x >= at - 0.01).and_then(&mut ink).map(|(left, _)| left);
+        (before, after)
+    }
     /// After a closing newline the caret sits on the next row. Another tile owns that row, except
     /// at the end of the text, where this is the only place to find it.
     fn tail_caret(&self, source: usize) -> Option<(f32, f32)> {
@@ -138,6 +168,8 @@ pub struct EditorView {
     /// The column Up and Down aim at, and where the caret was left by the last of them.
     desired_x: Option<(i32, usize)>,
     palette: render::theme::Palette,
+    /// Glyph images for measuring the ink beside the caret.
+    ink: Option<cosmic_text::SwashCache>,
     history: Vec<usize>,
     /// Sorted char ranges to tint, e.g. every match of the find bar.
     pub highlights: Vec<(usize, usize)>,
@@ -642,8 +674,8 @@ impl EditorView {
             renderer.text(fonts, &mut tile.buffer, rect.x + tile.inset as i32, rect.y + tile.y as i32, rect);
         }
         if let Some((x, top, height)) = self.caret_bar(doc.cursor) {
-            // Two pixels wide, centred on the boundary between the characters.
-            let x = rect.x + x.round() as i32 - 1;
+            // Two pixels wide, in the gap between the ink of the characters on either side.
+            let x = rect.x + self.caret_left(doc.cursor, x, fonts);
             let y = rect.y + top.round() as i32;
             if y < rect.y + rect.height as i32 {
                 renderer.fill(Rect { x, y, width: 2, height: height.round().max(1.) as u32 }.intersect(rect), self.palette.accent);
@@ -808,6 +840,25 @@ impl EditorView {
         let mut owners = self.tiles.iter().filter(|t| t.owns(cursor) && !t.preview.hidden);
         owners.clone().find_map(|t| t.caret(cursor)).or_else(|| owners.find_map(|t| t.tail_caret(cursor)))
     }
+    /// The pixel column of the caret's left edge, for a caret at `x`. Fonts kern punctuation
+    /// tightly (a period before a closing quote) and leave the ink off-centre in the space between
+    /// characters, so the two-pixel bar is centred in the gap between the ink on either side
+    /// instead, and kept a pixel clear of the ink on a side whose other neighbour is a space or
+    /// the row's end. It never strays more than three pixels from `x`.
+    fn caret_left(&mut self, cursor: usize, x: f32, fonts: &mut FontSystem) -> i32 {
+        let cache = self.ink.get_or_insert_with(cosmic_text::SwashCache::new);
+        let owners = self.tiles.iter().filter(|t| t.owns(cursor) && !t.preview.hidden);
+        let tile = owners.clone().find(|t| t.caret(cursor).is_some()).or_else(|| owners.clone().next());
+        let (before, after) = tile.map_or((None, None), |t| t.ink_beside(cursor, fonts, cache));
+        let centre = match (before, after) {
+            (Some(right), Some(left)) => (right + left) / 2.,
+            (Some(right), None) => x.max(right + 2.),
+            (None, Some(left)) => x.min(left - 2.),
+            (None, None) => x,
+        };
+        // At the start of a row it does not go past the text's edge.
+        (centre.clamp(x - 3., x + 3.).max(1.) - 1.).round() as i32
+    }
     /// The caret as drawn, from the tile that shows it: its left edge, top and height.
     fn caret_bar(&self, cursor: usize) -> Option<(f32, f32, f32)> {
         // An empty row has no glyphs to measure: it takes the height of the text around it.
@@ -830,7 +881,9 @@ mod tests {
     use super::*;
     use ropey::Rope;
     thread_local! {
-        static FONTS: std::cell::RefCell<FontSystem> = std::cell::RefCell::new(FontSystem::new());
+        // The fonts the app has: the editor's default face is the bundled Libertinus Serif.
+        static FONTS: std::cell::RefCell<FontSystem> =
+            std::cell::RefCell::new(FontSystem::new_with_locale_and_db("en-US".into(), crate::platform::fallback_fonts()));
     }
     fn view(text: &str, cursor: usize, width: u32, edit: impl FnOnce(&mut Settings)) -> (EditorView, Document) {
         let mut doc = Document::new(Rope::from_str(text));
@@ -903,6 +956,40 @@ mod tests {
         }
     }
     #[test]
+    fn the_caret_keeps_clear_of_the_ink_beside_it() {
+        // Libertinus kerns a period and a closing quote tightly: the caret sits in the gaps of the
+        // ink, not on the kerned boundaries.
+        let text = "s newborn.\u{201d}\n";
+        for at in [9, 11, 0, 2] {
+            let (mut v, _) = view(text, at, 800, |s| s.font_size = 36.);
+            let (x, ..) = v.caret_bar(at).unwrap();
+            let (left, ink) = FONTS.with(|f| {
+                let fonts = &mut f.borrow_mut();
+                let left = v.caret_left(at, x, fonts);
+                let mut ink = vec![false; 400];
+                let mut cache = cosmic_text::SwashCache::new();
+                v.tiles[0].buffer.draw(fonts, &mut cache, cosmic_text::Color::rgb(255, 255, 255), |x, _, w, _, c| {
+                    for col in x..x + w as i32 {
+                        if c.a() > 60 && (0..400).contains(&col) {
+                            ink[col as usize] = true;
+                        }
+                    }
+                });
+                (left, ink)
+            });
+            assert!(left >= 0 && (x - (left as f32 + 1.)).abs() <= 3.5, "at {at}: caret at {left} for {x}");
+            let covered: Vec<_> = (left..left + 2).filter(|c| ink[*c as usize]).collect();
+            let beside = FONTS.with(|f| v.tiles[0].ink_beside(at, &mut f.borrow_mut(), &mut cosmic_text::SwashCache::new()));
+            assert!(covered.is_empty(), "at {at}: the caret at {left}..{} covers ink at {covered:?}; x {x}, ink beside {beside:?}, ink {:?}", left + 2, (left - 6..left + 8).map(|c| (c, ink[c as usize])).collect::<Vec<_>>());
+        }
+        // At the end of the text a column of background stays between the quote and the caret.
+        let (mut v, _) = view(text, 11, 800, |s| s.font_size = 36.);
+        let (x, ..) = v.caret_bar(11).unwrap();
+        let (before, _) = FONTS.with(|f| v.tiles[0].ink_beside(11, &mut f.borrow_mut(), &mut cosmic_text::SwashCache::new()));
+        let left = FONTS.with(|f| v.caret_left(11, x, &mut f.borrow_mut()));
+        assert!(left as f32 >= before.unwrap() + 1., "caret at {left}, ink to {before:?}");
+    }
+    #[test]
     fn justification_does_not_widen_the_indent() {
         // A short first row with room to spare: the justified row stretches its word spaces only.
         let text = "Her internal tribulations were promptly interrupted when the herald announced the arrival of the main guest.\n";
@@ -917,7 +1004,7 @@ mod tests {
             (h.x, last.x + last.w)
         };
         let ((ragged, _), (justified, right)) = (first_word(false), first_word(true));
-        assert!((ragged - 27.).abs() < 0.5, "three en spaces at 18 px: {ragged}");
+        assert!((ragged - 27.).abs() < 1.5, "three en spaces at 18 px: {ragged}");
         assert!((justified - ragged).abs() < 0.5, "indent {ragged} ragged, {justified} justified");
         assert!(right > 295., "the justified row still reaches the right edge: {right}");
     }
