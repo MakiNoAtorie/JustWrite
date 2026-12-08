@@ -72,6 +72,32 @@ impl Tile {
             .cursor_position(&self.display_cursor(source))
             .map(|(x, y)| (x + self.inset, self.y + y))
     }
+    /// The caret as drawn: its left edge, top and height. It spans the font's ascent and descent,
+    /// centred in the row as the text is, so that it stands on the baseline beside the letters.
+    fn caret_bar(&self, source: usize, fallback: f32) -> Option<(f32, f32, f32)> {
+        let cursor = self.display_cursor(source);
+        let (x, top, row) = self
+            .buffer
+            .layout_runs()
+            .filter(|run| run.line_i == cursor.line)
+            .find_map(|run| run.cursor_position(&cursor).map(|x| (x + self.inset, run.line_top, (run.line_height, run.glyphs))))
+            .map(|(x, top, (height, glyphs))| (x, top, (height, self.glyph_height(glyphs).unwrap_or(fallback))))
+            .or_else(|| self.tail_caret(source).map(|(x, y)| (x, y - self.y, (self.buffer.metrics().line_height, self.glyph_height(&[]).unwrap_or(fallback)))))?;
+        let (line_height, glyphs) = row;
+        Some((x, self.y + top + (line_height - glyphs) / 2., glyphs))
+    }
+    /// The height of the font's ascent and descent on the row holding `glyphs`; on a row without
+    /// glyphs, that of another row of the tile; none if the tile has no glyphs at all.
+    fn glyph_height(&self, glyphs: &[cosmic_text::LayoutGlyph]) -> Option<f32> {
+        let lines = self.buffer.lines.iter().filter_map(|line| line.layout_opt()).flatten();
+        let height = |l: &cosmic_text::LayoutLine| l.max_ascent + l.max_descent;
+        lines
+            .clone()
+            .find(|l| !glyphs.is_empty() && l.glyphs.as_ptr() == glyphs.as_ptr())
+            .map(height)
+            .filter(|h| *h > 0.)
+            .or_else(|| lines.map(height).find(|h| *h > 0.))
+    }
     /// After a closing newline the caret sits on the next row. Another tile owns that row, except
     /// at the end of the text, where this is the only place to find it.
     fn tail_caret(&self, source: usize) -> Option<(f32, f32)> {
@@ -615,11 +641,12 @@ impl EditorView {
             let _ = orphan_tint;
             renderer.text(fonts, &mut tile.buffer, rect.x + tile.inset as i32, rect.y + tile.y as i32, rect);
         }
-        if let Some((x, y)) = self.caret_at(doc.cursor) {
-            let y = rect.y + y as i32;
-            let size = self.tiles.first().map_or(18., |t| t.size);
+        if let Some((x, top, height)) = self.caret_bar(doc.cursor) {
+            // Two pixels wide, centred on the boundary between the characters.
+            let x = rect.x + x.round() as i32 - 1;
+            let y = rect.y + top.round() as i32;
             if y < rect.y + rect.height as i32 {
-                renderer.fill(Rect { x: rect.x + x as i32, y, width: 2, height: size.ceil() as u32 + 5 }.intersect(rect), self.palette.accent);
+                renderer.fill(Rect { x, y, width: 2, height: height.round().max(1.) as u32 }.intersect(rect), self.palette.accent);
             }
         }
     }
@@ -781,6 +808,17 @@ impl EditorView {
         let mut owners = self.tiles.iter().filter(|t| t.owns(cursor) && !t.preview.hidden);
         owners.clone().find_map(|t| t.caret(cursor)).or_else(|| owners.find_map(|t| t.tail_caret(cursor)))
     }
+    /// The caret as drawn, from the tile that shows it: its left edge, top and height.
+    fn caret_bar(&self, cursor: usize) -> Option<(f32, f32, f32)> {
+        // An empty row has no glyphs to measure: it takes the height of the text around it.
+        let size = self.tiles.first().map_or(18., |t| t.buffer.metrics().font_size);
+        let fallback = self.tiles.iter().find_map(|t| t.glyph_height(&[])).unwrap_or(size * 1.15);
+        let mut owners = self.tiles.iter().filter(|t| t.owns(cursor) && !t.preview.hidden);
+        owners
+            .clone()
+            .find_map(|t| t.caret(cursor).and_then(|_| t.caret_bar(cursor, fallback)))
+            .or_else(|| owners.find_map(|t| t.caret_bar(cursor, fallback)))
+    }
     /// Asks for the caret to be brought into view the next time the text is laid out.
     pub fn ensure_cursor(&mut self, _doc: &Document) {
         self.reveal = true;
@@ -843,6 +881,27 @@ mod tests {
         assert!(shown(&v).contains("* * *") && !shown(&v).contains("#"), "{}", shown(&v));
     }
 
+    #[test]
+    fn the_caret_stands_on_the_baseline_beside_the_letters() {
+        // Tall rows leave room above and below the text; the caret spans the text, not the room.
+        for line_height in [1.2, 1.6, 2.5] {
+            let (v, _) = view("Ha(b)c\n\n", 3, 800, |s| {
+                s.font_size = 36.;
+                s.line_height = line_height;
+            });
+            let run = v.tiles[0].buffer.layout_runs().next().unwrap();
+            let (x, top, height) = v.caret_bar(3).unwrap();
+            assert_eq!(x, v.caret_at(3).unwrap().0);
+            assert!(top < run.line_y - 0.75 * 36. && top > run.line_y - 36., "{line_height}: top {top}, baseline {}", run.line_y);
+            let bottom = top + height;
+            assert!(bottom > run.line_y + 0.15 * 36. && bottom < run.line_y + 0.35 * 36., "{line_height}: bottom {bottom}, baseline {}", run.line_y);
+            // On the empty row at the end, the same height in the same place within the row.
+            let end = "Ha(b)c\n\n".len();
+            let (_, row) = v.caret_at(end).unwrap();
+            let (_, empty_top, empty_height) = v.caret_bar(end).unwrap();
+            assert!((empty_height - height).abs() < 0.5 && (empty_top - row - (top - run.line_top)).abs() < 0.5, "{line_height}: {empty_top} {empty_height} on the row at {row}; text {top} {height} line_top {}", run.line_top);
+        }
+    }
     #[test]
     fn justification_does_not_widen_the_indent() {
         // A short first row with room to spare: the justified row stretches its word spaces only.
