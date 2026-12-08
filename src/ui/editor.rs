@@ -844,16 +844,40 @@ mod tests {
     }
 
     #[test]
+    fn justification_does_not_widen_the_indent() {
+        // A short first row with room to spare: the justified row stretches its word spaces only.
+        let text = "Her internal tribulations were promptly interrupted when the herald announced the arrival of the main guest.\n";
+        let first_word = |justify: bool| {
+            let (v, _) = view(text, 200, 300, |s| {
+                s.indent = 3;
+                s.justify = justify;
+            });
+            let run = v.tiles[0].buffer.layout_runs().next().unwrap();
+            let h = run.glyphs.iter().find(|g| &run.text[g.start..g.end] == "H").unwrap();
+            let last = run.glyphs.last().unwrap();
+            (h.x, last.x + last.w)
+        };
+        let ((ragged, _), (justified, right)) = (first_word(false), first_word(true));
+        assert!((ragged - 27.).abs() < 0.5, "three en spaces at 18 px: {ragged}");
+        assert!((justified - ragged).abs() < 0.5, "indent {ragged} ragged, {justified} justified");
+        assert!(right > 295., "the justified row still reaches the right edge: {right}");
+    }
+    #[test]
     fn raw_view_indents_every_paragraph_the_first_too() {
         let text = "First *one*\nSecond\n\n> A letter. <\n";
         let (v, _) = view(text, 14, 800, |s| s.indent = 3);
-        let indent = "\u{2002}".repeat(3);
+        let indent = prose::INDENT.repeat(3);
         assert_eq!(v.tiles[0].preview.text, format!("{indent}First one\n"));
         assert_eq!(v.tiles[1].preview.text, format!("{indent}Second\n"));
         assert!(!shown(&v).contains(&format!("{indent}A letter")), "a set-off block is not indented: {}", shown(&v));
         // The caret at a paragraph's start sits after the indent.
         let (unindented, _) = view(text, 14, 800, |_| {});
         assert!(v.caret_at(0).unwrap().0 > unindented.caret_at(0).unwrap().0 + 10.);
+        // So does the caret on a new, empty line.
+        let text = "First\n\n";
+        let (v, _) = view(text, 6, 800, |s| s.indent = 3);
+        let (unindented, _) = view(text, 6, 800, |_| {});
+        assert!(v.caret_at(6).unwrap().0 > unindented.caret_at(6).unwrap().0 + 10., "{:?} vs {:?}", v.caret_at(6), unindented.caret_at(6));
     }
 
     #[test]
@@ -906,7 +930,7 @@ mod tests {
         };
         let (v, doc) = view(text, 0, 800, preview);
         let shown: Vec<&str> = v.tiles.iter().map(|t| t.preview.text.as_str()).collect();
-        let indent = "\u{2002}".repeat(4);
+        let indent = prose::INDENT.repeat(4);
         // The cursor line shows no markers, and a chapter start is flush.
         assert_eq!(shown[0], "First one\n");
         assert_eq!(shown[1], format!("{indent}Second\n"));

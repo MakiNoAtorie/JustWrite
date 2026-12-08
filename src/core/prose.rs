@@ -383,6 +383,8 @@ impl Presentation {
     }
 }
 
+/// One unit of the first-line indent as shown: an en space, joined to what follows.
+pub const INDENT: &str = "\u{2002}\u{2060}";
 #[derive(Clone, Copy)]
 pub struct Options<'a> {
     pub marker: &'a Marker,
@@ -646,10 +648,14 @@ pub fn present(source: &str, start: usize, cursor_line: Option<usize>, initial: 
         }
         out.center = note && !prose;
     }
-    if options.indent > 0 && options.quote.is_none() && !out.hidden && !out.center && !out.text.trim().is_empty() {
+    // An empty paragraph is indented too, so that the caret on a new line waits where the text
+    // will start.
+    if options.indent > 0 && options.quote.is_none() && !out.hidden && !out.center {
         // The indent has no source entry: the caret at the start of the line sits after it, and a
-        // click inside it lands on the first character.
-        let prefix = "\u{2002}".repeat(options.indent as usize);
+        // click inside it lands on the first character. Each en space is followed by a word
+        // joiner, so the indent and the first word make one unbreakable word: justification only
+        // stretches the spaces between words, and the indent keeps its width.
+        let prefix = INDENT.repeat(options.indent as usize);
         let shift = prefix.len();
         out.text.insert_str(0, &prefix);
         for span in &mut out.spans {
